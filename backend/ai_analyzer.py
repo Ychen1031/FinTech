@@ -51,11 +51,33 @@ SYSTEM_PROMPT = """你是一位專為台灣高齡長輩服務的「銀齡金融�
 """
 
 
+def _get_local_env_api_key() -> str:
+    """
+    若後端未直接傳入 api_key（例如從 LINE Webhook 收到長輩傳送的照片），
+    自動嘗試從環境變數或 frontend/.env.local 讀取 VITE_GEMINI_API_KEY
+    """
+    for env_k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "VITE_GEMINI_API_KEY"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            return val
+    env_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", ".env.local")
+    if os.path.exists(env_file):
+        try:
+            with open(env_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("VITE_GEMINI_API_KEY="):
+                        return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return ""
+
+
 async def call_gemini_vlm(
     masked_image_b64: str,
     api_key: str,
     ocr_hint: str = "",
-    model_name: str = "gemini-3.5-flash-lite"
+    model_name: str = "gemini-3-flash-preview"
 ) -> Optional[Dict[str, Any]]:
     """
     使用 Google Gemini 多模態模型解析遮罩後的金融文件影像
@@ -88,9 +110,8 @@ async def call_gemini_vlm(
 
     models_to_try = [
         model_name,
-        "gemini-3.5-flash",
-        "gemini-3.5-pro",
-        "gemini-2.5-flash-lite",
+        "gemini-3.0-flash",
+        "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash"
     ]
 
@@ -182,8 +203,7 @@ async def analyze_financial_document(
     """
     effective_api_key = (
         api_key
-        or os.environ.get("OPENAI_API_KEY")
-        or os.environ.get("GEMINI_API_KEY")
+        or _get_local_env_api_key()
         or ""
     ).strip()
     ai_result = None

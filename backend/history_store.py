@@ -23,10 +23,12 @@ class RecognitionHistoryStore:
 
     def _auto_repair_noisy_records(self) -> None:
         """
-        自動修復先前因邊框雜訊或低解析度細明體被誤判標題為 'eee' 或 '帳單暨繳款通知書' 的上傳紀錄
+        自動清理內建範例測試紀錄，並修復先前因邊框雜訊或低解析度細明體被誤判標題的紀錄
         """
         conn = get_db_connection()
         cur = conn.cursor()
+        cur.execute("DELETE FROM recognition_records WHERE source_type = 'sample'")
+        conn.commit()
         cur.execute("SELECT * FROM recognition_records WHERE source_type = 'upload'")
         rows = cur.fetchall()
         for r in rows:
@@ -378,7 +380,9 @@ class RecognitionHistoryStore:
     def list_records(self) -> List[Dict[str, Any]]:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute("SELECT * FROM recognition_records ORDER BY created_at DESC, rowid DESC")
+        cur.execute("DELETE FROM recognition_records WHERE source_type = 'sample'")
+        conn.commit()
+        cur.execute("SELECT * FROM recognition_records WHERE source_type != 'sample' ORDER BY created_at DESC, rowid DESC")
         rows = cur.fetchall()
         conn.close()
         return [self._row_to_dict(r) for r in rows]

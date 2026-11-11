@@ -113,13 +113,21 @@ export default function App() {
   };
 
   const fileInputRef = useRef(null);
+  const lastSeenTopRecordIdRef = useRef(null);
 
-  // 初始載入範例清單、家屬守護看板與已收集的歷史辨識紀錄
+  // 初始載入範例清單、家屬守護看板與已收集的歷史辨識紀錄，並每 3.5 秒自動同步 LINE 傳圖與家屬回覆
   useEffect(() => {
     fetchSamples();
     fetchFamilyDashboard();
-    fetchHistory();
+    fetchHistory(false);
+
+    const syncInterval = setInterval(() => {
+      fetchHistory(true);
+      fetchFamilyDashboard();
+    }, 3500);
+
     return () => {
+      clearInterval(syncInterval);
       if (window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
@@ -146,12 +154,44 @@ export default function App() {
     }
   };
 
-  const fetchHistory = async () => {
+  const fetchHistory = async (isBackgroundPoll = false) => {
     try {
       const res = await fetch(`${API_BASE}/api/history`);
       if (res.ok) {
         const data = await res.json();
         setHistoryData(data);
+        const topRec = data?.records?.[0];
+        if (topRec) {
+          if (lastSeenTopRecordIdRef.current === null) {
+            lastSeenTopRecordIdRef.current = topRec.record_id;
+            setCurrentDocResult((prev) =>
+              prev || {
+                record_id: topRec.record_id,
+                document_id: topRec.document_id,
+                original_image_url: topRec.original_image_url,
+                preprocessing: topRec.preprocessing,
+                analysis: topRec.analysis
+              }
+            );
+          } else if (
+            isBackgroundPoll &&
+            topRec.record_id !== lastSeenTopRecordIdRef.current
+          ) {
+            lastSeenTopRecordIdRef.current = topRec.record_id;
+            if (topRec.document_id === 'line_upload') {
+              setCurrentDocResult({
+                record_id: topRec.record_id,
+                document_id: topRec.document_id,
+                original_image_url: topRec.original_image_url,
+                preprocessing: topRec.preprocessing,
+                analysis: topRec.analysis
+              });
+              setNewFileBanner(
+                `📲 已同步收到您剛剛在 LINE 傳送的文件照片：「${topRec.doc_title}」`
+              );
+            }
+          }
+        }
       }
     } catch (err) {
       console.error('Failed to load history:', err);
@@ -594,8 +634,8 @@ export default function App() {
     }
   };
 
-  // 分享給家人或請家人協助確認
-  const handleNotifyFamily = async (customNote = '') => {
+  // 分享給家人或請家人協助確認（支援自動觸發真實 LINE Bot 推播與原生 LINE 開啟）
+  const handleNotifyFamily = async (customNote = '', openNativeLine = false) => {
     if (!currentDocResult?.analysis) return;
     const { analysis } = currentDocResult;
     try {
@@ -613,11 +653,49 @@ export default function App() {
       });
       const data = await res.json();
       if (data.notification) {
-        setShareSuccessBanner(
-          analysis.is_scam
-            ? `已緊急推播通知家屬（${data.notification.recipients.join('、')}）協助把關！可點右上角「家屬守護端」查看或模擬家屬回覆。`
-            : `已將「${analysis.doc_title}」導讀重點與應備清單傳送給家人（${data.notification.recipients.join('、')}）！`
-        );
+        const linePushedOk = data.line_push_result?.ok;
+        const shareText =
+          data.notification.line_share_text ||
+          `【銀齡金融翻譯官】${analysis.doc_title}：${analysis.summary_one_line}`;
+
+        if (openNativeLine) {
+          try {
+            if (navigator.clipboard) {
+              await navigator.clipboard.writeText(shareText);
+            }
+          } catch {
+            // ignore
+          }
+
+          const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
+          if (isMobile) {
+            window.location.href = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+          } else {
+            fetch(`${API_BASE}/api/family/line/open`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: shareText,
+                push_bot: false
+              })
+            }).catch(() => {});
+          }
+
+          setShareSuccessBanner(
+            linePushedOk
+              ? `✅ 已開啟 LINE 並同步推播至「銀齡家屬守護網」！（手機可點卡片上「💬 點此轉傳給其他好友／群組」直接選擇家人；電腦版 LINE 已複製完整中文，按 Cmd+V / Ctrl+V 即可直接貼上！）`
+              : `✅ 已開啟電腦版 LINE 並將「${analysis.doc_title}」完整繁體中文訊息複製到剪貼簿，在好友聊天室按 Cmd+V / Ctrl+V 即可直接貼上傳送！`
+          );
+        } else {
+          const lineSuffix = linePushedOk
+            ? '（✅ 已同步透過 LINE 官方帳號推播至家屬真實手機 LINE，可於卡片直接點「轉傳給其他好友」！）'
+            : '（可點右上角「家屬守護端」開啟真實 LINE 轉傳或設定 LINE Bot 自動推播）';
+          setShareSuccessBanner(
+            analysis.is_scam
+              ? `已緊急推播高風險警示通知至家屬 LINE 協助把關！${lineSuffix}`
+              : `已將「${analysis.doc_title}」導讀重點與應備清單傳送至家屬 LINE！${lineSuffix}`
+          );
+        }
         fetchFamilyDashboard();
       }
     } catch (err) {
@@ -793,8 +871,13 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (currentDocResult) setCurrentStep(3);
-                else handleSelectSample('bank_kyc', false, true, 'guide');
+                if (currentDocResult) {
+                  setCurrentStep(3);
+                } else if (historyData?.records?.length > 0) {
+                  handleOpenRecordInStep3(historyData.records[0]);
+                } else {
+                  handleSelectSample('bank_kyc', false, true, 'guide');
+                }
               }}
               className={`flex w-full items-center gap-3.5 rounded-2xl px-4 py-4 text-left text-lg font-bold transition ${
                 currentStep === 3
@@ -1817,14 +1900,25 @@ export default function App() {
                               </button>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => handleNotifyFamily()}
-                              className="flex items-center gap-2 rounded-xl border-2 border-[#0f5c5c] bg-white px-4 py-2 text-sm font-bold text-[#0f5c5c] hover:bg-teal-50"
-                            >
-                              <Share2 className="h-4 w-4" />
-                              分享給家人
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleNotifyFamily('', true)}
+                                className="flex items-center gap-2 rounded-xl bg-[#06C755] px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-[#05b04b] transition"
+                              >
+                                <Share2 className="h-4 w-4" />
+                                💬 用 LINE 傳給家人
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleNotifyFamily()}
+                                className="flex items-center gap-2 rounded-xl border-2 border-[#0f5c5c] bg-white px-4 py-2 text-sm font-bold text-[#0f5c5c] hover:bg-teal-50"
+                              >
+                                <Users className="h-4 w-4" />
+                                推播至家屬守護網
+                              </button>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -1944,11 +2038,11 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  handleNotifyFamily('我已經逐項確認好應備資料，準備出門辦理囉！')
+                                  handleNotifyFamily('我已經逐項確認好應備資料，準備出門辦理囉！', true)
                                 }
-                                className="rounded-xl bg-emerald-700 px-3.5 py-1.5 text-xs text-white shrink-0 ml-2"
+                                className="rounded-xl bg-[#06C755] px-3.5 py-1.5 text-xs text-white shrink-0 ml-2"
                               >
-                                順便通知家人
+                                💬 用 LINE 通知家人
                               </button>
                             </div>
                           )}
@@ -2020,6 +2114,7 @@ export default function App() {
         dashboardData={familyDashboard}
         onReplyNotification={handleReplyNotification}
         onAddGuardian={handleAddGuardian}
+        onRefreshDashboard={fetchFamilyDashboard}
       />
 
       <ScamQuickCheckerModal

@@ -110,47 +110,7 @@ def init_db() -> None:
         )
     """)
 
-    # 檢查並寫入預設家屬守護名單
-    cur.execute("SELECT COUNT(*) AS cnt FROM family_guardians")
-    if cur.fetchone()["cnt"] == 0:
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        default_guardians = [
-            ("g_son", "王小明", "長子（緊急聯絡人）", "0912-345-678", 1, 1, now_str),
-            ("g_daughter", "王雅婷", "女兒（同住／鄰近家屬）", "0928-888-168", 1, 1, now_str),
-            ("g_social_worker", "陳淑芬 社工師", "楠梓社區關懷據點", "07-361-5111", 1, 0, now_str),
-        ]
-        cur.executemany("""
-            INSERT INTO family_guardians (id, name, relation, phone, line_bound, auto_notify_scam, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, default_guardians)
-
-    # 檢查並寫入預設家屬通知示範紀錄
-    cur.execute("SELECT COUNT(*) AS cnt FROM family_notifications")
-    if cur.fetchone()["cnt"] == 0:
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cur.execute("""
-            INSERT INTO family_notifications (
-                id, timestamp, doc_title, doc_category, alert_type, is_scam,
-                summary, suspicious_demands_json, custom_note, recipients_json,
-                status, reply_sender, reply_time, reply_message, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            "notif_init_1",
-            "今日 10:15",
-            "客戶審查權益通知",
-            "銀行通知",
-            "family_share",
-            0,
-            "銀行請長輩於 60 天內更新客戶基本資料，需準備確認書與身分證。",
-            "[]",
-            "長輩將文件導讀結果分享給家屬查看。",
-            json.dumps(["王小明（長子）", "王雅婷（女兒）"], ensure_ascii=False),
-            "已由家屬確認回覆",
-            "王小明（長子）",
-            "今日 10:22",
-            "爸，這張是銀行例行的資料更新通知，這禮拜五早上有空我載您去分行辦，身分證先放家裡收好喔！",
-            now_str
-        ))
+    # 註：不再於每次空表時強制塞入預設模擬家屬（王小明等）與模擬通知，尊重使用者新增／清空後之真實狀態
 
     # 檢查並寫入預設 165 防詐規則庫
     cur.execute("SELECT COUNT(*) AS cnt FROM scam_rules")

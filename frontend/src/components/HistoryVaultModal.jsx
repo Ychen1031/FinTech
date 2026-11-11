@@ -282,15 +282,15 @@ export default function HistoryVaultView({
                   <div className="flex-1 space-y-2.5 w-full">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        {rec.source_type === 'upload' ? (
-                          <span className="inline-flex items-center gap-1 rounded-lg bg-[#0f5c5c] px-2.5 py-1 text-xs font-bold text-white">
+                        {rec.document_id === 'line_upload' ? (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-[#06C755] px-2.5 py-1 text-xs font-extrabold text-white shadow-xs">
                             <UploadCloud className="h-3.5 w-3.5" />
-                            自訂上傳：{rec.filename}
+                            📲 LINE 傳圖辨識：{rec.filename}
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 rounded-lg bg-teal-50 px-2.5 py-1 text-xs font-bold text-[#0f5c5c] border border-teal-200">
-                            <Sparkles className="h-3.5 w-3.5" />
-                            範例測試
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-[#0f5c5c] px-2.5 py-1 text-xs font-bold text-white">
+                            <UploadCloud className="h-3.5 w-3.5" />
+                            📸 網頁自訂上傳：{rec.filename}
                           </span>
                         )}
 
