@@ -731,7 +731,13 @@ export default function App() {
     }
   };
 
-  // 切換字體大小
+  // 切換字體大小（同步套用至根節點 <html>，讓全站所有 Tailwind rem 文字與彈窗同步放大）
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.remove('senior-scale-normal', 'senior-scale-large', 'senior-scale-xlarge');
+    root.classList.add(`senior-scale-${fontScale}`);
+  }, [fontScale]);
+
   const cycleFontScale = () => {
     if (fontScale === 'normal') setFontScale('large');
     else if (fontScale === 'large') setFontScale('xlarge');
@@ -739,7 +745,11 @@ export default function App() {
   };
 
   const fontScaleLabel =
-    fontScale === 'xlarge' ? '超大字體' : fontScale === 'large' ? '特大字體' : '標準大字';
+    fontScale === 'xlarge'
+      ? '超大字體 (135%)'
+      : fontScale === 'large'
+      ? '特大字體 (115%)'
+      : '標準大字 (100%)';
 
   const analysis = currentDocResult?.analysis;
   const preprocessing = currentDocResult?.preprocessing;
@@ -802,8 +812,14 @@ export default function App() {
           <button
             type="button"
             onClick={cycleFontScale}
-            className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
-            title="點擊切換字體大小"
+            className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-sm font-bold transition ${
+              fontScale === 'xlarge'
+                ? 'border-amber-500 bg-amber-100 text-amber-950 shadow-xs'
+                : fontScale === 'large'
+                ? 'border-teal-400 bg-teal-50 text-[#0f5c5c]'
+                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100'
+            }`}
+            title="點擊切換全站字體大小（標準大字 100% ➔ 特大字體 115% ➔ 超大字體 135%）"
           >
             <Type className="h-4 w-4 text-[#0f5c5c]" />
             字級：{fontScaleLabel}
