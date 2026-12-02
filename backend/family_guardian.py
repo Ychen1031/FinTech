@@ -848,6 +848,10 @@ class FamilyGuardianStore:
         )
         line_share_url = f"https://line.me/R/share?text={urllib.parse.quote(share_text)}"
         line_pushed = bool(row["line_pushed"]) if "line_pushed" in row_keys else False
+        # 解析分享文字中的單據原圖檢視頁連結，並提供單據圖片網址給前端（手機原生分享可直接附上圖片檔）
+        doc_view_match = re.search(r"https?://\S+/api/line/doc-view/s_[0-9a-f]+", share_text)
+        doc_view_url = doc_view_match.group(0) if doc_view_match else ""
+        image_url = f"/api/line/doc-image/{img_id}.jpg" if img_id else ""
         return {
             "id": row["id"],
             "timestamp": row["timestamp"],
@@ -859,6 +863,8 @@ class FamilyGuardianStore:
             "suspicious_demands": demands,
             "five_questions": fq,
             "image_id": img_id,
+            "image_url": image_url,
+            "doc_view_url": doc_view_url,
             "custom_note": row["custom_note"] or "",
             "recipients": json.loads(row["recipients_json"] or "[]"),
             "status": row["status"],

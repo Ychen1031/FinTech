@@ -914,6 +914,9 @@ export default function App() {
     if (!currentDocResult?.analysis) return;
     const { analysis } = currentDocResult;
     const fq = analysis.five_questions || {};
+    // 長輩上傳（或範例）的單據圖片（後端回傳為 data:image/jpeg;base64,...）
+    const docImageDataUrl =
+      currentDocResult.original_image_url || currentDocResult.preprocessing?.enhanced_image_url || '';
     try {
       const res = await fetch(`${API_BASE}/api/family/notify`, {
         method: 'POST',
@@ -925,6 +928,7 @@ export default function App() {
           summary: analysis.summary_one_line,
           suspicious_demands: analysis.scam_analysis?.suspicious_demands || [],
           five_questions: fq,
+          image_data_url: docImageDataUrl.startsWith('data:') ? docImageDataUrl : '',
           custom_note:
             customNote ||
             `期限：${analysis.deadline || '請見單據'}｜下一步：${analysis.next_step_short || ''}`
@@ -933,6 +937,7 @@ export default function App() {
       const data = await res.json();
       if (data.notification) {
         const linePushedOk = data.line_push_result?.ok;
+        const hasImage = Boolean(data.notification.image_id || docImageDataUrl);
         const fallbackFqBlock = fq.what_is_it
           ? `\n\n📖【五題白話導讀】\n① 這是什麼：${fq.what_is_it || ''}\n② 要不要辦／期限：${fq.need_action_and_deadline || ''}\n③ 去哪裡／帶什麼：${fq.where_and_what_to_bring || ''}\n④ 哪裡要簽名：${fq.where_to_sign || ''}\n⑤ 注意事項：${fq.important_notes || ''}`
           : '';
@@ -950,8 +955,27 @@ export default function App() {
           }
 
           const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
+          let sharedWithImageFile = false;
           if (isMobile) {
-            window.location.href = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+            // 手機優先使用系統原生分享：可將「單據圖片檔＋導讀文字」一起傳到 LINE 給家人
+            if (docImageDataUrl.startsWith('data:') && navigator.share && navigator.canShare) {
+              try {
+                const blob = await (await fetch(docImageDataUrl)).blob();
+                const file = new File([blob], `${analysis.doc_title || '金融單據'}.jpg`, {
+                  type: blob.type || 'image/jpeg'
+                });
+                if (navigator.canShare({ files: [file] })) {
+                  await navigator.share({ files: [file], text: shareText, title: analysis.doc_title });
+                  sharedWithImageFile = true;
+                }
+              } catch (shareErr) {
+                // 使用者取消分享時不再跳轉 LINE
+                if (shareErr?.name === 'AbortError') sharedWithImageFile = true;
+              }
+            }
+            if (!sharedWithImageFile) {
+              window.location.href = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+            }
           } else {
             fetch(`${API_BASE}/api/family/line/open`, {
               method: 'POST',
@@ -963,19 +987,26 @@ export default function App() {
             }).catch(() => {});
           }
 
+          const imageNote = hasImage
+            ? sharedWithImageFile
+              ? '（📸 單據圖片已一併附上）'
+              : data.notification.doc_view_url
+              ? '（📸 訊息內附「單據原圖」連結，家人點開即可看到照片）'
+              : ''
+            : '';
           setShareSuccessBanner(
             linePushedOk
-              ? `✅ 已開啟 LINE 並同步推播「重點＋完整五題白話導讀」至銀齡家屬守護網！（手機可點卡片上「💬 點此轉傳完整五題導讀給家人」選擇親友；電腦版 LINE 按 Cmd+V / Ctrl+V 即可貼上！）`
-              : `✅ 已開啟電腦版 LINE 並將「${analysis.doc_title}」完整五題白話導讀複製到剪貼簿，在好友聊天室按 Cmd+V / Ctrl+V 即可貼上傳送！`
+              ? `✅ 已開啟 LINE 並同步推播「${hasImage ? '單據圖片＋' : ''}重點＋完整五題白話導讀」至銀齡家屬守護網！${imageNote}（手機可點卡片上「💬 點此轉傳導讀＋單據圖片給家人」選擇親友；電腦版 LINE 按 Cmd+V / Ctrl+V 即可貼上！）`
+              : `✅ 已開啟 LINE 並將「${analysis.doc_title}」完整五題白話導讀複製到剪貼簿${imageNote}，在好友聊天室按 Cmd+V / Ctrl+V 即可貼上傳送！`
           );
         } else {
           const lineSuffix = linePushedOk
-            ? '（✅ 已同步透過 LINE 官方帳號推播「重點＋完整五題白話導讀」至手機 LINE，可於卡片直接點綠鈕轉傳給家人！）'
+            ? `（✅ 已同步透過 LINE 官方帳號推播「${hasImage ? '單據圖片＋' : ''}重點＋完整五題白話導讀」至手機 LINE，可於卡片直接點綠鈕轉傳給家人！）`
             : '（可點右上角「家屬守護端」開啟真實 LINE 轉傳或設定 LINE Bot 自動推播）';
           setShareSuccessBanner(
             analysis.is_scam
-              ? `已緊急推播高風險警示與五題白話導讀至家屬 LINE 協助把關！${lineSuffix}`
-              : `已將「${analysis.doc_title}」重點與完整五題白話導讀傳送至家屬 LINE！${lineSuffix}`
+              ? `已緊急推播高風險警示、單據圖片與五題白話導讀至家屬 LINE 協助把關！${lineSuffix}`
+              : `已將「${analysis.doc_title}」${hasImage ? '單據圖片、' : ''}重點與完整五題白話導讀傳送至家屬 LINE！${lineSuffix}`
           );
         }
         fetchFamilyDashboard();
