@@ -193,8 +193,17 @@ class RecognitionHistoryStore:
             "masked_ocr_text": row["masked_ocr_text"] or "",
             "original_image_url": row["original_image_url"] or "",
             "preprocessing": json.loads(row["preprocessing_json"] or "{}"),
-            "analysis": json.loads(row["analysis_json"] or "{}"),
+            "analysis": self._normalize_analysis_tts(json.loads(row["analysis_json"] or "{}")),
         }
+
+    @staticmethod
+    def _normalize_analysis_tts(analysis_obj: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(analysis_obj, dict):
+            tts_obj = analysis_obj.get("tts")
+            if isinstance(tts_obj, dict) and tts_obj.get("taiwanese"):
+                from taiwanese_tts import to_taiwanese_colloquial
+                tts_obj["taiwanese"] = to_taiwanese_colloquial(tts_obj["taiwanese"])
+        return analysis_obj
 
     def add_record(
         self,

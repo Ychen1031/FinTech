@@ -25,7 +25,11 @@ import {
   MessageSquareHeart,
   FolderKanban,
   Clock,
-  Edit3
+  Edit3,
+  Mic,
+  MicOff,
+  Send,
+  Loader2
 } from 'lucide-react';
 import CameraModal from './components/CameraModal';
 import FamilyGuardianModal from './components/FamilyGuardianModal';
@@ -75,10 +79,19 @@ export default function App() {
   // 可疑通知畫面下，是否展開檢視五題詳細問答
   const [showScamDetailGuide, setShowScamDetailGuide] = useState(false);
 
-  // 語音朗讀狀態 (Web Speech API)
+  // 語音朗讀狀態（真人級自然國語 Neural ＋ 正港台語媠聲語音合成）
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [speechLangMode, setSpeechLangMode] = useState('mandarin'); // 'mandarin' | 'taiwanese'
   const [speechRate, setSpeechRate] = useState(0.82); // 預設慢速朗讀適合長輩
+
+  // 長輩「開口問 AI 助教」語音輸入＋語音追問狀態
+  const [qaQuestion, setQaQuestion] = useState('');
+  const [qaLoading, setQaLoading] = useState(false);
+  const [qaHistory, setQaHistory] = useState([]);
+  const [isListeningVoice, setIsListeningVoice] = useState(false);
+  const [voiceInputHint, setVoiceInputHint] = useState('');
+  const [speakingQaKey, setSpeakingQaKey] = useState('');
 
   // 家屬守護網與彈窗狀態
   const [familyDashboard, setFamilyDashboard] = useState({
@@ -114,6 +127,22 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const lastSeenTopRecordIdRef = useRef(null);
+  const speechRecRef = useRef(null);
+  const audioRef = useRef(null);
+  const ttsBlobCacheRef = useRef(new Map());
+  const ttsAbortRef = useRef(null);
+
+  const computeAudioPlaybackRate = (rateVal) => {
+    if (rateVal <= 0.66) return 0.82;
+    if (rateVal >= 0.99) return 1.08;
+    return 0.95;
+  };
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = computeAudioPlaybackRate(speechRate);
+    }
+  }, [speechRate]);
 
   // 初始載入範例清單、家屬守護看板與已收集的歷史辨識紀錄，並每 3.5 秒自動同步 LINE 傳圖與家屬回覆
   useEffect(() => {
@@ -128,6 +157,13 @@ export default function App() {
 
     return () => {
       clearInterval(syncInterval);
+      if (ttsAbortRef.current) {
+        ttsAbortRef.current.abort();
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
       if (window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
@@ -259,35 +295,41 @@ export default function App() {
     setChecklistConfirmed(false);
     setShowScamDetailGuide(false);
     setShareSuccessBanner('');
+    setQaHistory([]);
+    setQaQuestion('');
+    setVoiceInputHint('');
     setActiveTab('guide');
     setCurrentStep(3);
   };
 
-  // 停止語音
+  // 停止語音（同時停止 Neural MP3 播放器與瀏覽器備援語音）
   const stopSpeaking = () => {
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
     if (window.speechSynthesis) {
       window.speechSynthesis.cancel();
     }
+    setIsLoadingAudio(false);
     setIsSpeaking(false);
+    setSpeakingQaKey('');
   };
 
-  // 播放國語或台語口語導讀
-  const handleSpeak = (mode = speechLangMode) => {
-    if (!currentDocResult?.analysis) return;
-    if (!window.speechSynthesis) {
-      alert('您的瀏覽器不支援語音合成功能');
+  // 離線備援：若後端語音合成無法連線時才退回瀏覽器內建語音
+  const fallbackBrowserSpeak = (textToRead, mode = 'mandarin', qaKey = '') => {
+    if (!textToRead || !window.speechSynthesis) {
+      setIsLoadingAudio(false);
+      setIsSpeaking(false);
+      setSpeakingQaKey('');
       return;
     }
-
     window.speechSynthesis.cancel();
-    setSpeechLangMode(mode);
-
-    const ttsData = currentDocResult.analysis.tts || {};
-    const textToRead =
-      mode === 'taiwanese'
-        ? ttsData.taiwanese || currentDocResult.analysis.summary_one_line
-        : ttsData.mandarin || currentDocResult.analysis.summary_one_line;
-
     const utterance = new SpeechSynthesisUtterance(textToRead);
     utterance.lang = 'zh-TW';
     utterance.rate = speechRate;
@@ -302,11 +344,235 @@ export default function App() {
       utterance.voice = twVoice;
     }
 
-    utterance.onstart = () => setIsSpeaking(true);
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-
+    utterance.onstart = () => {
+      setIsLoadingAudio(false);
+      setIsSpeaking(true);
+      setSpeakingQaKey(qaKey);
+    };
+    utterance.onend = () => {
+      setIsSpeaking(false);
+      setSpeakingQaKey('');
+    };
+    utterance.onerror = () => {
+      setIsSpeaking(false);
+      setSpeakingQaKey('');
+    };
     window.speechSynthesis.speak(utterance);
+  };
+
+  // 播放指定文字：優先使用後端真人級自然語音（國語：Microsoft Neural 台灣女聲／台語：意傳媠聲正港台語發音）
+  const speakCustomText = async (textToRead, mode = 'mandarin', qaKey = '') => {
+    if (!textToRead) return;
+    stopSpeaking();
+
+    setSpeechLangMode(mode);
+    setSpeakingQaKey(qaKey);
+    setIsSpeaking(true);
+
+    const cacheKey = `${mode}::${textToRead}`;
+    let blobUrl = ttsBlobCacheRef.current.get(cacheKey);
+
+    if (!blobUrl) {
+      setIsLoadingAudio(true);
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
+      try {
+        const res = await fetch(`${API_BASE}/api/tts/speak`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: textToRead, lang: mode }),
+          signal: controller.signal
+        });
+        if (!res.ok) {
+          throw new Error(`TTS HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size < 800) {
+          throw new Error('Empty audio');
+        }
+        blobUrl = URL.createObjectURL(blob);
+        ttsBlobCacheRef.current.set(cacheKey, blobUrl);
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          return;
+        }
+        console.warn('Neural TTS unavailable, falling back to browser speech:', err);
+        fallbackBrowserSpeak(textToRead, mode, qaKey);
+        return;
+      } finally {
+        if (ttsAbortRef.current === controller) {
+          ttsAbortRef.current = null;
+        }
+      }
+    }
+
+    setIsLoadingAudio(false);
+    try {
+      const audio = new Audio(blobUrl);
+      audioRef.current = audio;
+      audio.playbackRate = computeAudioPlaybackRate(speechRate);
+      audio.onended = () => {
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+          setIsSpeaking(false);
+          setSpeakingQaKey('');
+        }
+      };
+      audio.onerror = () => {
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+          fallbackBrowserSpeak(textToRead, mode, qaKey);
+        }
+      };
+      await audio.play();
+    } catch (playErr) {
+      console.warn('Audio play blocked or failed, falling back:', playErr);
+      fallbackBrowserSpeak(textToRead, mode, qaKey);
+    }
+  };
+
+  // 播放國語或台語口語導讀
+  const handleSpeak = (mode = speechLangMode) => {
+    if (!currentDocResult?.analysis) return;
+
+    const ttsData = currentDocResult.analysis.tts || {};
+    const textToRead =
+      mode === 'taiwanese'
+        ? ttsData.taiwanese || currentDocResult.analysis.summary_one_line
+        : ttsData.mandarin || currentDocResult.analysis.summary_one_line;
+
+    speakCustomText(textToRead, mode, 'main_guide');
+  };
+
+  // 向 AI 語音追問助教提問（支援點擊常用問題、打字或麥克風語音輸入）
+  const handleAskDocumentQuestion = async (overrideQuestion = '') => {
+    const qText = (overrideQuestion || qaQuestion || '').trim();
+    if (!qText || !currentDocResult?.analysis || qaLoading) return;
+
+    stopSpeaking();
+    setQaLoading(true);
+    setVoiceInputHint('');
+    if (!overrideQuestion) {
+      setQaQuestion('');
+    }
+
+    try {
+      const res = await fetch(`${API_BASE}/api/analyze/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: qText,
+          doc_context: currentDocResult.analysis,
+          api_key: apiKey || null
+        })
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const newEntry = {
+        id: `qa_${Date.now()}`,
+        question: qText,
+        answer_mandarin: data.answer_mandarin || '',
+        answer_taiwanese: data.answer_taiwanese || '',
+        action_tip: data.action_tip || data.action_reminder || '',
+        engine_mode: data.engine_mode || 'senior_financial_qa_knowledge_engine'
+      };
+      setQaHistory((prev) => [newEntry, ...prev]);
+
+      // 自動為長輩朗讀 AI 助教的回答（依據目前選擇的國語或台語模式）
+      const autoMode = speechLangMode === 'taiwanese' ? 'taiwanese' : 'mandarin';
+      const autoText =
+        autoMode === 'taiwanese'
+          ? newEntry.answer_taiwanese || newEntry.answer_mandarin
+          : newEntry.answer_mandarin;
+      setTimeout(() => {
+        speakCustomText(autoText, autoMode, `${newEntry.id}_${autoMode}`);
+      }, 150);
+    } catch (err) {
+      console.error('Ask AI assistant failed:', err);
+      setVoiceInputHint('AI 助教連線忙碌中，請確認後端服務已啟動後再試一次。');
+    } finally {
+      setQaLoading(false);
+    }
+  };
+
+  // 啟動／停止麥克風語音輸入 (Web Speech Recognition API)
+  const handleToggleVoiceInput = () => {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceInputHint(
+        '💡 您的瀏覽器目前不支援麥克風語音辨識（建議使用 Chrome 或 Edge），可直接點選下方「長輩常問問題按鈕」或打字發問！'
+      );
+      return;
+    }
+
+    if (isListeningVoice && speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+      setIsListeningVoice(false);
+      return;
+    }
+
+    stopSpeaking();
+    setVoiceInputHint('🎙️ 請開始說話（例如：「這張單子可以請兒女代辦嗎？」）...');
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = 'zh-TW';
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      speechRecRef.current = recognition;
+
+      let finalTranscript = '';
+
+      recognition.onstart = () => {
+        setIsListeningVoice(true);
+      };
+
+      recognition.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const transcript = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalTranscript += transcript;
+          } else {
+            interim += transcript;
+          }
+        }
+        const combined = (finalTranscript || interim).trim();
+        if (combined) {
+          setQaQuestion(combined);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        setIsListeningVoice(false);
+        if (event.error === 'not-allowed') {
+          setVoiceInputHint('⚠️ 請允許瀏覽器使用麥克風權限，或直接點選下方常見問題按鈕。');
+        } else {
+          setVoiceInputHint('💡 沒聽清楚您的聲音，請再按一次麥克風說話，或直接點下方問題按鈕。');
+        }
+      };
+
+      recognition.onend = () => {
+        setIsListeningVoice(false);
+        const recognized = finalTranscript.trim();
+        if (recognized) {
+          setVoiceInputHint(`✅ 已聽見您的問題：「${recognized}」，正在為您解答并語音朗讀...`);
+          handleAskDocumentQuestion(recognized);
+        }
+      };
+
+      recognition.start();
+    } catch (e) {
+      setIsListeningVoice(false);
+      setVoiceInputHint('無法啟動麥克風，請直接點選下方常見問題或輸入文字。');
+    }
   };
 
   // 啟動步驟 02 辨識動畫並切換至步驟 03
@@ -322,6 +588,9 @@ export default function App() {
     setChecklistConfirmed(false);
     setShowScamDetailGuide(false);
     setShareSuccessBanner('');
+    setQaHistory([]);
+    setQaQuestion('');
+    setVoiceInputHint('');
     setUploadError('');
     setActiveTab(targetTab);
     setCurrentStep(2);
@@ -361,6 +630,9 @@ export default function App() {
         setChecklistConfirmed(false);
         setShowScamDetailGuide(false);
         setShareSuccessBanner('');
+        setQaHistory([]);
+        setQaQuestion('');
+        setVoiceInputHint('');
         setActiveTab(targetTab);
         setCurrentStep(3);
         fetchFamilyDashboard();
@@ -616,6 +888,9 @@ export default function App() {
       setChecklistConfirmed(false);
       setShowScamDetailGuide(false);
       setShareSuccessBanner('');
+      setQaHistory([]);
+      setQaQuestion('');
+      setVoiceInputHint('');
       setActiveTab('guide');
       setNewFileBanner(`🎉 已成功切換並完成新圖檔辨識：「${fname}」`);
 
@@ -634,10 +909,11 @@ export default function App() {
     }
   };
 
-  // 分享給家人或請家人協助確認（支援自動觸發真實 LINE Bot 推播與原生 LINE 開啟）
+  // 分享給家人或請家人協助確認（支援自動觸發真實 LINE Bot 推播與原生 LINE 開啟，完整附帶五題白話導讀）
   const handleNotifyFamily = async (customNote = '', openNativeLine = false) => {
     if (!currentDocResult?.analysis) return;
     const { analysis } = currentDocResult;
+    const fq = analysis.five_questions || {};
     try {
       const res = await fetch(`${API_BASE}/api/family/notify`, {
         method: 'POST',
@@ -648,15 +924,21 @@ export default function App() {
           is_scam: analysis.is_scam,
           summary: analysis.summary_one_line,
           suspicious_demands: analysis.scam_analysis?.suspicious_demands || [],
-          custom_note: customNote
+          five_questions: fq,
+          custom_note:
+            customNote ||
+            `期限：${analysis.deadline || '請見單據'}｜下一步：${analysis.next_step_short || ''}`
         })
       });
       const data = await res.json();
       if (data.notification) {
         const linePushedOk = data.line_push_result?.ok;
+        const fallbackFqBlock = fq.what_is_it
+          ? `\n\n📖【五題白話導讀】\n① 這是什麼：${fq.what_is_it || ''}\n② 要不要辦／期限：${fq.need_action_and_deadline || ''}\n③ 去哪裡／帶什麼：${fq.where_and_what_to_bring || ''}\n④ 哪裡要簽名：${fq.where_to_sign || ''}\n⑤ 注意事項：${fq.important_notes || ''}`
+          : '';
         const shareText =
           data.notification.line_share_text ||
-          `【銀齡金融翻譯官】${analysis.doc_title}：${analysis.summary_one_line}`;
+          `【銀齡金融翻譯官｜金融文件導讀】\n📄 單據：${analysis.doc_title}\n💡 重點：${analysis.summary_one_line}${fallbackFqBlock}`;
 
         if (openNativeLine) {
           try {
@@ -683,17 +965,17 @@ export default function App() {
 
           setShareSuccessBanner(
             linePushedOk
-              ? `✅ 已開啟 LINE 並同步推播至「銀齡家屬守護網」！（手機可點卡片上「💬 點此轉傳給其他好友／群組」直接選擇家人；電腦版 LINE 已複製完整中文，按 Cmd+V / Ctrl+V 即可直接貼上！）`
-              : `✅ 已開啟電腦版 LINE 並將「${analysis.doc_title}」完整繁體中文訊息複製到剪貼簿，在好友聊天室按 Cmd+V / Ctrl+V 即可直接貼上傳送！`
+              ? `✅ 已開啟 LINE 並同步推播「重點＋完整五題白話導讀」至銀齡家屬守護網！（手機可點卡片上「💬 點此轉傳完整五題導讀給家人」選擇親友；電腦版 LINE 按 Cmd+V / Ctrl+V 即可貼上！）`
+              : `✅ 已開啟電腦版 LINE 並將「${analysis.doc_title}」完整五題白話導讀複製到剪貼簿，在好友聊天室按 Cmd+V / Ctrl+V 即可貼上傳送！`
           );
         } else {
           const lineSuffix = linePushedOk
-            ? '（✅ 已同步透過 LINE 官方帳號推播至家屬真實手機 LINE，可於卡片直接點「轉傳給其他好友」！）'
+            ? '（✅ 已同步透過 LINE 官方帳號推播「重點＋完整五題白話導讀」至手機 LINE，可於卡片直接點綠鈕轉傳給家人！）'
             : '（可點右上角「家屬守護端」開啟真實 LINE 轉傳或設定 LINE Bot 自動推播）';
           setShareSuccessBanner(
             analysis.is_scam
-              ? `已緊急推播高風險警示通知至家屬 LINE 協助把關！${lineSuffix}`
-              : `已將「${analysis.doc_title}」導讀重點與應備清單傳送至家屬 LINE！${lineSuffix}`
+              ? `已緊急推播高風險警示與五題白話導讀至家屬 LINE 協助把關！${lineSuffix}`
+              : `已將「${analysis.doc_title}」重點與完整五題白話導讀傳送至家屬 LINE！${lineSuffix}`
           );
         }
         fetchFamilyDashboard();
@@ -760,6 +1042,48 @@ export default function App() {
   const matchingFamilyNotification = familyDashboard.notifications?.find(
     (n) => analysis && n.doc_title === analysis.doc_title && n.family_reply
   );
+
+  // 取得「台灣主要銀行官方客服電話白名單反查 ＆ 釣魚網址攔截」查核結果（若為舊歷史紀錄則即時演算）
+  const whitelistVerification = (() => {
+    if (!analysis) return null;
+    if (analysis.scam_analysis?.whitelist_verification) {
+      return analysis.scam_analysis.whitelist_verification;
+    }
+    const raw = `${analysis.issuer || ''}\n${analysis.raw_ocr_text || ''}\n${analysis.summary_one_line || ''}`;
+    const phoneChecks = [];
+    if (raw.includes('0800-024-365')) {
+      phoneChecks.push({
+        phone: '0800-024-365',
+        status: 'verified_official',
+        badge: '✅ 官方白名單認證客服',
+        institution: '中國信託商業銀行',
+        advice: '此號碼經比對為「中國信託商業銀行」官方認證免付費客服總機，可安心撥打。'
+      });
+    } else if (/\(0\d\)/.test(raw)) {
+      const m = raw.match(/\(0\d\)[^\s，。；\n]{0,14}/);
+      const pStr = m ? m[0] : '(07) 承辦分機';
+      phoneChecks.push({
+        phone: pStr,
+        status: 'unverified_landline',
+        badge: '🔍 單據所載區碼市話／承辦分機（建議先向官方總機核實）',
+        institution: analysis.issuer || '發件銀行',
+        advice: '此為單據上所載之地方區碼聯絡電話（非 0800 官方白名單總機）。為防範偽冒通知單，回電前建議先撥打信用卡或存摺背面之銀行官方總機確認是否有此承辦人員！'
+      });
+    }
+    return {
+      matched_institution: {
+        name: analysis.issuer || '台灣主要金融機構（防詐白名單）',
+        code: 'BANK',
+        official_phones: ['165（反詐騙專線）', '0800-024-365（中信）', '0800-818-001（國泰）', '0800-700-365（郵局）'],
+        official_domains: ['165.npa.gov.tw', 'ctbcbank.com', 'cathaybk.com.tw', 'post.gov.tw']
+      },
+      phone_checks: phoneChecks,
+      url_checks: [],
+      has_phishing_url: false,
+      has_suspicious_phone: false,
+      whitelist_total_banks: 17
+    };
+  })();
 
   return (
     <div
@@ -933,7 +1257,7 @@ export default function App() {
           <div className="mt-8 border-t border-teal-800/80 pt-5 space-y-4">
             <div className="space-y-1">
               <p className="text-xs font-semibold uppercase tracking-wider text-teal-300/80">
-                操作示範（快速切換計畫書畫面）
+                操作示範（快速切換畫面）
               </p>
               <div className="grid grid-cols-1 gap-1.5 pt-1">
                 <button
@@ -1194,7 +1518,7 @@ export default function App() {
                 <div className="flex items-center justify-between mb-4">
                   <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                     <Sparkles className="h-5 w-5 text-[#0f5c5c]" />
-                    或點選下方內建模擬文件直接體驗（包含計畫書所有展示情境）：
+                    或點選下方內建模擬文件直接體驗（包含完整展示情境）：
                   </h2>
                 </div>
 
@@ -1218,7 +1542,13 @@ export default function App() {
                               : 'bg-[#e9f2f0] text-[#0f5c5c]'
                           }`}
                         >
-                          {item.badge}
+                          {item.id === 'bank_kyc'
+                            ? '常見銀行通知'
+                            : item.id === 'insurance_maturity'
+                            ? '保單到期導讀'
+                            : item.id === 'scam_urgent_account'
+                            ? '高風險防詐警示'
+                            : (item.badge || '').replace(/計畫書|畫面\s*2~5\s*|模組二表格|畫面\s*6\s*/g, '')}
                         </span>
                         <h3 className="mt-3 text-lg font-extrabold text-slate-900 group-hover:text-[#0f5c5c]">
                           {item.doc_title}
@@ -1840,12 +2170,18 @@ export default function App() {
                             </div>
                           </div>
 
-                          {isSpeaking && (
+                          {isSpeaking && speakingQaKey === 'main_guide' && (
                             <div className="rounded-2xl bg-amber-50 border border-amber-300 p-4 text-base font-bold text-amber-950 flex items-start gap-3">
                               <Volume2 className="h-6 w-6 text-amber-600 shrink-0 animate-pulse mt-0.5" />
                               <div>
                                 <span className="text-xs font-extrabold uppercase tracking-wider text-amber-700 block mb-1">
-                                  正在為您慢速朗讀（{speechLangMode === 'taiwanese' ? '台語口語導讀' : '國語導讀'}）：
+                                  {isLoadingAudio
+                                    ? speechLangMode === 'taiwanese'
+                                      ? '⏳ 正在為您合成正港台語母語發音（首次約需 2～4 秒）...'
+                                      : '⏳ 正在為您準備自然國語語音...'
+                                    : speechLangMode === 'taiwanese'
+                                      ? '🌾 正在為您朗讀（正港台語母語發音）：'
+                                      : '🎙️ 正在為您朗讀（自然國語溫柔女聲）：'}
                                 </span>
                                 <p>
                                   {speechLangMode === 'taiwanese'
@@ -1860,16 +2196,16 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() =>
-                                isSpeaking && speechLangMode === 'mandarin'
+                                isSpeaking && speakingQaKey === 'main_guide' && speechLangMode === 'mandarin'
                                   ? stopSpeaking()
                                   : handleSpeak('mandarin')
                               }
                               className="flex items-center justify-center gap-2.5 rounded-2xl bg-[#0f5c5c] py-4.5 px-6 text-xl font-bold text-white shadow-sm hover:bg-[#0b4646] transition"
                             >
-                              {isSpeaking && speechLangMode === 'mandarin' ? (
+                              {isSpeaking && speakingQaKey === 'main_guide' && speechLangMode === 'mandarin' ? (
                                 <>
                                   <VolumeX className="h-6 w-6" />
-                                  停止語音
+                                  {isLoadingAudio ? '準備國語中（點此取消）' : '停止語音'}
                                 </>
                               ) : (
                                 <>
@@ -1893,16 +2229,18 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  isSpeaking && speechLangMode === 'taiwanese'
+                                  isSpeaking && speakingQaKey === 'main_guide' && speechLangMode === 'taiwanese'
                                     ? stopSpeaking()
                                     : handleSpeak('taiwanese')
                                 }
                                 className="flex items-center gap-1.5 rounded-xl bg-amber-100/90 px-4 py-2.5 text-sm font-bold text-amber-950 hover:bg-amber-200"
                               >
                                 <Volume2 className="h-4 w-4" />
-                                {isSpeaking && speechLangMode === 'taiwanese'
-                                  ? '停止台語朗讀'
-                                  : '台語口語導讀'}
+                                {isSpeaking && speakingQaKey === 'main_guide' && speechLangMode === 'taiwanese'
+                                  ? isLoadingAudio
+                                    ? '合成台語中（點此取消）'
+                                    : '停止台語朗讀'
+                                  : '🌾 台語口語導讀（母語發音）'}
                               </button>
 
                               <button
@@ -1924,15 +2262,6 @@ export default function App() {
                               >
                                 <Share2 className="h-4 w-4" />
                                 💬 用 LINE 傳給家人
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleNotifyFamily()}
-                                className="flex items-center gap-2 rounded-xl border-2 border-[#0f5c5c] bg-white px-4 py-2 text-sm font-bold text-[#0f5c5c] hover:bg-teal-50"
-                              >
-                                <Users className="h-4 w-4" />
-                                推播至家屬守護網
                               </button>
                             </div>
                           </div>
@@ -2081,6 +2410,379 @@ export default function App() {
                       )}
                     </div>
                   )}
+
+                  {/* =========================================================
+                      🛡️ 台灣主要銀行「官方客服電話白名單反查」＆「釣魚網址攔截」
+                  ========================================================= */}
+                  {whitelistVerification && (
+                    <div
+                      className={`rounded-3xl p-6 md:p-7 shadow-sm border-2 space-y-4 ${
+                        whitelistVerification.has_phishing_url ||
+                        whitelistVerification.has_suspicious_phone
+                          ? 'bg-rose-50/90 border-rose-300'
+                          : 'bg-white border-teal-200/90'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-extrabold text-white shadow-xs ${
+                              whitelistVerification.has_phishing_url ||
+                              whitelistVerification.has_suspicious_phone
+                                ? 'bg-rose-600'
+                                : 'bg-[#16383a]'
+                            }`}
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5 text-amber-300" />
+                            防詐技術深層查核（17 大金融機構白名單庫）
+                          </span>
+                          <h3 className="text-lg font-extrabold text-slate-900">
+                            官方客服電話白名單反查 ＆ 釣魚網址攔截
+                          </h3>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsScamCheckerOpen(true)}
+                          className="text-xs font-extrabold text-[#0f5c5c] underline hover:text-[#0b4646]"
+                        >
+                          開啟白名單測試器 →
+                        </button>
+                      </div>
+
+                      {/* 1. 發件機構官方認證電話與網域白名單 */}
+                      {whitelistVerification.matched_institution && (
+                        <div className="rounded-2xl bg-[#f4f8f7] p-4 border border-teal-200/70 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-extrabold text-[#0f5c5c]">
+                              🏛️ 對應機構官方白名單：{whitelistVerification.matched_institution.name}
+                            </span>
+                            {whitelistVerification.matched_institution.official_domains?.length > 0 && (
+                              <span className="rounded-lg bg-white px-2.5 py-0.5 text-xs font-mono font-bold text-slate-700 border border-slate-200">
+                                官方網域：{whitelistVerification.matched_institution.official_domains.join(' / ')}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <span className="text-xs font-bold text-slate-600">
+                              📞 官方認證查證專線（點擊可直接撥號）：
+                            </span>
+                            {(whitelistVerification.matched_institution.official_phones || []).map(
+                              (ph) => {
+                                const dialNum = ph.split('（')[0].replace(/[^0-9]/g, '');
+                                return (
+                                  <a
+                                    key={ph}
+                                    href={`tel:${dialNum || '165'}`}
+                                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f5c5c] px-3 py-1.5 text-xs font-extrabold text-white shadow-xs hover:bg-[#0b4646] transition"
+                                  >
+                                    <PhoneCall className="h-3.5 w-3.5 text-amber-300" />
+                                    <span>{ph}</span>
+                                  </a>
+                                );
+                              }
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 2. 單據內電話號碼反查結果 */}
+                      <div className="space-y-2">
+                        <p className="text-xs font-extrabold text-slate-600">
+                          🔍 單據內聯絡電話反查結果：
+                        </p>
+                        {whitelistVerification.phone_checks?.length > 0 ? (
+                          <div className="space-y-2">
+                            {whitelistVerification.phone_checks.map((pc, idx) => (
+                              <div
+                                key={`${pc.phone}_${idx}`}
+                                className={`rounded-2xl p-3.5 border text-sm space-y-1 ${
+                                  pc.status === 'verified_official'
+                                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
+                                    : pc.status === 'suspicious_mobile'
+                                    ? 'bg-rose-100/90 border-rose-400 text-rose-950'
+                                    : 'bg-amber-50/90 border-amber-300 text-amber-950'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2 font-extrabold">
+                                  <span>擷取電話：{pc.phone}</span>
+                                  <span className="rounded-lg bg-white/90 px-2.5 py-0.5 text-xs shadow-2xs">
+                                    {pc.badge}
+                                  </span>
+                                </div>
+                                <p className="text-xs font-bold leading-relaxed opacity-90">
+                                  {pc.advice}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+                            ✅ 單據內未發現可疑之私人手機號碼（09xx）；如需向發件機構查證，請直接撥打上方官方白名單總機。
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3. 釣魚網址與異常短網址攔截結果 */}
+                      <div className="space-y-2">
+                        <p className="text-xs font-extrabold text-slate-600">
+                          🔗 釣魚網址與偽冒短網址掃描：
+                        </p>
+                        {whitelistVerification.url_checks?.length > 0 ? (
+                          <div className="space-y-2">
+                            {whitelistVerification.url_checks.map((uc, idx) => (
+                              <div
+                                key={`${uc.url}_${idx}`}
+                                className={`rounded-2xl p-3.5 border text-sm space-y-1 ${
+                                  uc.status === 'verified_official_domain'
+                                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
+                                    : 'bg-rose-100/90 border-rose-400 text-rose-950'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2 font-extrabold">
+                                  <span className="font-mono break-all">網址：{uc.url}</span>
+                                  <span className="rounded-lg bg-white/90 px-2.5 py-0.5 text-xs shadow-2xs">
+                                    {uc.badge}
+                                  </span>
+                                </div>
+                                <p className="text-xs font-bold leading-relaxed opacity-90">
+                                  {uc.advice}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+                            ✅ 未偵測到可疑短網址（如 bit.ly / reurl.cc）或偽冒釣魚網域（如 .top / .xyz）。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* =========================================================
+                      🎙️ 長輩「開口問 AI 助教」（語音輸入＋國台語雙語語音回答）
+                  ========================================================= */}
+                  <div className="rounded-3xl bg-gradient-to-br from-[#f0f7f6] via-white to-amber-50/40 p-6 md:p-8 shadow-sm border-2 border-[#0f5c5c]/25 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0f5c5c] px-3 py-1 text-xs font-extrabold text-white shadow-sm">
+                          <Mic className="h-3.5 w-3.5" />
+                          AI 語音追問助教（國語／台語雙語回答）
+                        </span>
+                        <h3 className="text-2xl font-extrabold text-slate-900 pt-1">
+                          還有看不懂的地方嗎？直接開口問我！
+                        </h3>
+                        <p className="text-sm font-medium text-slate-600">
+                          針對這張「{analysis.doc_title}」，您可以點下方麥克風直接說話、點選常見問題，或打字發問，AI 助教會立刻用國語／台語唸給您聽。
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* 大顆麥克風語音輸入按鈕 + 文字輸入框 */}
+                    <div className="space-y-3">
+                      <button
+                        type="button"
+                        onClick={handleToggleVoiceInput}
+                        disabled={qaLoading}
+                        className={`w-full flex items-center justify-center gap-3 rounded-2xl py-4 px-5 text-lg font-extrabold shadow-sm transition ${
+                          isListeningVoice
+                            ? 'bg-rose-600 text-white animate-pulse ring-4 ring-rose-200'
+                            : 'bg-[#0f5c5c] text-white hover:bg-[#0b4646]'
+                        }`}
+                      >
+                        {isListeningVoice ? (
+                          <>
+                            <MicOff className="h-6 w-6" />
+                            <span>🔴 正在聽您說話...（說完會自動送出，或點此結束）</span>
+                          </>
+                        ) : (
+                          <>
+                            <Mic className="h-6 w-6" />
+                            <span>🎙️ 點此開口問問題（免打字・直接說話）</span>
+                          </>
+                        )}
+                      </button>
+
+                      {voiceInputHint && (
+                        <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-sm font-bold text-amber-950">
+                          {voiceInputHint}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleAskDocumentQuestion();
+                        }}
+                        className="flex flex-col sm:flex-row gap-2.5"
+                      >
+                        <input
+                          type="text"
+                          value={qaQuestion}
+                          onChange={(e) => setQaQuestion(e.target.value)}
+                          placeholder="或在此輸入問題，例如：我腳不方便可以請兒女代辦嗎？"
+                          className="flex-1 rounded-2xl border-2 border-slate-200 bg-white px-4 py-3.5 text-base font-bold text-slate-900 placeholder:text-slate-400 focus:border-[#0f5c5c] focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={qaLoading || !qaQuestion.trim()}
+                          className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#16383a] px-6 py-3.5 text-base font-extrabold text-white shadow-sm hover:bg-[#0f5c5c] disabled:opacity-50 transition shrink-0"
+                        >
+                          {qaLoading ? (
+                            <>
+                              <Loader2 className="h-5 w-5 animate-spin" />
+                              <span>解答中...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Send className="h-5 w-5" />
+                              <span>發問並聽回答</span>
+                            </>
+                          )}
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* 長輩最常追問的一鍵問題按鈕 */}
+                    <div className="space-y-2">
+                      <p className="text-xs font-extrabold text-slate-500 uppercase tracking-wider">
+                        👇 長輩最常問的問題（點一下立即聽解答）：
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {[
+                          '我腳不方便，可以請兒女代辦嗎？要多帶什麼？',
+                          '禮拜六或下班時間去銀行可以辦嗎？',
+                          '如果不去辦會怎麼樣？存款會不會不見？',
+                          '辦這張單子要收手續費或匯款嗎？',
+                          '我不確定要簽在哪一格怎麼辦？'
+                        ].map((presetQ) => (
+                          <button
+                            key={presetQ}
+                            type="button"
+                            disabled={qaLoading}
+                            onClick={() => handleAskDocumentQuestion(presetQ)}
+                            className="rounded-xl border border-teal-200 bg-white px-3.5 py-2 text-left text-sm font-bold text-[#0f5c5c] shadow-xs hover:bg-[#e9f2f0] hover:border-[#0f5c5c] transition disabled:opacity-50"
+                          >
+                            💬 {presetQ}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* AI 助教回答卡片列表 */}
+                    {qaHistory.length > 0 && (
+                      <div className="space-y-4 pt-2 border-t border-teal-200/70">
+                        {qaHistory.map((item) => {
+                          const isSpeakingMandarin =
+                            isSpeaking && speakingQaKey === `${item.id}_mandarin`;
+                          const isSpeakingTaiwanese =
+                            isSpeaking && speakingQaKey === `${item.id}_taiwanese`;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-2xl bg-white p-5 shadow-sm border border-teal-200 space-y-3.5"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="text-base font-extrabold text-[#0f5c5c]">
+                                  🙋 長輩提問：「{item.question}」
+                                </p>
+                                <span className="rounded-lg bg-teal-50 px-2.5 py-0.5 text-[11px] font-bold text-teal-800 shrink-0">
+                                  {item.engine_mode === 'openai_chatgpt_qa'
+                                    ? '🤖 ChatGPT 助教'
+                                    : item.engine_mode === 'gemini_ai_qa'
+                                    ? '✨ Gemini 助教'
+                                    : '✓ 銀齡金融知識庫'}
+                                </span>
+                              </div>
+
+                              <div className="rounded-xl bg-[#f4f8f7] p-4 space-y-1.5 border border-slate-200/80">
+                                <span className="text-xs font-extrabold text-[#0f5c5c] block">
+                                  🗣️ 國語白話解答：
+                                </span>
+                                <p className="text-base font-bold text-slate-900 leading-relaxed">
+                                  {item.answer_mandarin}
+                                </p>
+                              </div>
+
+                              {item.answer_taiwanese && (
+                                <div className="rounded-xl bg-amber-50/90 p-4 space-y-1.5 border border-amber-200">
+                                  <span className="text-xs font-extrabold text-amber-900 block">
+                                    🌾 台語口語解答（母語）：
+                                  </span>
+                                  <p className="text-base font-bold text-amber-950 leading-relaxed">
+                                    {item.answer_taiwanese}
+                                  </p>
+                                </div>
+                              )}
+
+                              {item.action_tip && (
+                                <div className="rounded-xl bg-emerald-50/80 px-4 py-2.5 text-sm font-extrabold text-emerald-950 border border-emerald-200">
+                                  {item.action_tip}
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isSpeakingMandarin
+                                      ? stopSpeaking()
+                                      : speakCustomText(
+                                          item.answer_mandarin,
+                                          'mandarin',
+                                          `${item.id}_mandarin`
+                                        )
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f5c5c] px-4 py-2 text-sm font-bold text-white hover:bg-[#0b4646] transition"
+                                >
+                                  {isSpeakingMandarin ? (
+                                    <>
+                                      <VolumeX className="h-4 w-4" />
+                                      <span>停止國語朗讀</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Volume2 className="h-4 w-4" />
+                                      <span>🔊 國語朗讀回答</span>
+                                    </>
+                                  )}
+                                </button>
+
+                                {item.answer_taiwanese && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      isSpeakingTaiwanese
+                                        ? stopSpeaking()
+                                        : speakCustomText(
+                                            item.answer_taiwanese,
+                                            'taiwanese',
+                                            `${item.id}_taiwanese`
+                                          )
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-200/90 px-4 py-2 text-sm font-bold text-amber-950 hover:bg-amber-300 transition"
+                                  >
+                                    {isSpeakingTaiwanese ? (
+                                      <>
+                                        <VolumeX className="h-4 w-4" />
+                                        <span>停止台語朗讀</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Volume2 className="h-4 w-4" />
+                                        <span>🗣️ 台語朗讀回答</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

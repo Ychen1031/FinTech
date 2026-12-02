@@ -9,15 +9,22 @@
 """
 
 import os
+import io
+import re
 import json
 import uuid
+import base64
+import hashlib
 import urllib.parse
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 import httpx
+from PIL import Image, ImageOps
 from database import get_db_connection, init_db, DATA_DIR
 
 LINE_CONFIG_PATH = os.path.join(DATA_DIR, "line_config.json")
+SHARED_IMAGES_DIR = os.path.join(DATA_DIR, "shared_images")
+os.makedirs(SHARED_IMAGES_DIR, exist_ok=True)
 
 
 class FamilyGuardianStore:
@@ -36,8 +43,143 @@ class FamilyGuardianStore:
         notif_cols = [r["name"] for r in cur.fetchall()]
         if "line_pushed" not in notif_cols:
             cur.execute("ALTER TABLE family_notifications ADD COLUMN line_pushed INTEGER DEFAULT 0")
+        if "five_questions_json" not in notif_cols:
+            cur.execute("ALTER TABLE family_notifications ADD COLUMN five_questions_json TEXT DEFAULT '{}'")
+        if "image_id" not in notif_cols:
+            cur.execute("ALTER TABLE family_notifications ADD COLUMN image_id TEXT DEFAULT ''")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS line_share_links (
+                id TEXT PRIMARY KEY,
+                share_text TEXT NOT NULL,
+                image_id TEXT DEFAULT '',
+                doc_title TEXT DEFAULT '',
+                created_at TEXT
+            )
+        """)
+        cur.execute("PRAGMA table_info(line_share_links)")
+        link_cols = [r["name"] for r in cur.fetchall()]
+        if "image_id" not in link_cols:
+            cur.execute("ALTER TABLE line_share_links ADD COLUMN image_id TEXT DEFAULT ''")
+        if "doc_title" not in link_cols:
+            cur.execute("ALTER TABLE line_share_links ADD COLUMN doc_title TEXT DEFAULT ''")
         conn.commit()
         conn.close()
+
+    def save_shared_image(self, image_source: Optional[Union[bytes, str]]) -> str:
+        """將上傳或範例單據影像轉為高畫質輕量 JPEG 存入 shared_images，供 LINE 卡片、圖片訊息與轉傳原圖預覽使用"""
+        if not image_source:
+            return ""
+        if isinstance(image_source, str):
+            s = image_source.strip()
+            if s.startswith("img_") and os.path.exists(os.path.join(SHARED_IMAGES_DIR, f"{s}.jpg")):
+                return s
+            if "base64," in s:
+                try:
+                    raw_bytes = base64.b64decode(s.split("base64,", 1)[1])
+                except Exception:
+                    return ""
+            else:
+                return ""
+        elif isinstance(image_source, (bytes, bytearray)):
+            raw_bytes = bytes(image_source)
+        else:
+            return ""
+
+        if len(raw_bytes) < 200:
+            return ""
+
+        try:
+            img_hash = hashlib.md5(raw_bytes).hexdigest()[:12]
+            img_id = f"img_{img_hash}"
+            out_path = os.path.join(SHARED_IMAGES_DIR, f"{img_id}.jpg")
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                return img_id
+
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode != "RGB":
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    if im.mode in ("RGBA", "LA"):
+                        bg.paste(im, mask=im.split()[-1])
+                        im = bg
+                    else:
+                        im = im.convert("RGB")
+                im.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                im.save(out_path, format="JPEG", quality=85, optimize=True)
+            return img_id
+        except Exception as e:
+            print("save_shared_image error:", e)
+            return ""
+
+    def get_shared_image_bytes(self, img_id: str) -> Optional[bytes]:
+        clean_id = re.sub(r"[^a-zA-Z0-9_]", "", (img_id or "").replace(".jpg", ""))
+        if not clean_id:
+            return None
+        p = os.path.join(SHARED_IMAGES_DIR, f"{clean_id}.jpg")
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return f.read()
+        return None
+
+    def save_share_link(
+        self,
+        share_text: str,
+        image_id: str = "",
+        doc_title: str = "",
+        share_id: str = ""
+    ) -> str:
+        """將完整（含五題白話導讀＋單據圖片連結）之轉傳內容存入 SQLite 短網址表"""
+        if not share_id:
+            digest = hashlib.md5(f"{doc_title}|{image_id}|{share_text}".encode("utf-8")).hexdigest()[:10]
+            share_id = f"s_{digest}"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO line_share_links (id, share_text, image_id, doc_title, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (share_id, share_text, image_id or "", doc_title or "", now_str)
+        )
+        conn.commit()
+        conn.close()
+        return share_id
+
+    def get_share_link_record(self, share_id: str) -> Optional[Dict[str, Any]]:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM line_share_links WHERE id = ?", (share_id,))
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            return None
+        keys = row.keys()
+        return {
+            "id": row["id"],
+            "share_text": row["share_text"],
+            "image_id": (row["image_id"] or "") if "image_id" in keys else "",
+            "doc_title": (row["doc_title"] or "") if "doc_title" in keys else "",
+            "created_at": row["created_at"] or ""
+        }
+
+    def get_share_link_text(self, share_id: str) -> Optional[str]:
+        rec = self.get_share_link_record(share_id)
+        return rec["share_text"] if rec else None
+
+    def get_active_public_base_url(self) -> str:
+        """讀取目前啟用中的 HTTPS 公網隧道網址（例如 https://xxx.app.lhr.life），供 LINE Flex 轉傳按鈕與圖片預覽使用"""
+        status_file = os.path.join(DATA_DIR, "webhook_sync_status.json")
+        if os.path.exists(status_file):
+            try:
+                with open(status_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                w_url = (data.get("webhook_url") or "").strip()
+                if w_url.startswith("https://") and "/api/line/webhook" in w_url and data.get("put_status") == 200:
+                    return w_url.split("/api/line/webhook")[0].rstrip("/")
+            except Exception:
+                pass
+        return ""
 
     # =========================================================
     # LINE Messaging API 設定管理與真實推播
@@ -143,6 +285,21 @@ class FamilyGuardianStore:
                 "error": f"無法連線至 LINE 伺服器：{str(e)}"
             }
 
+    def _format_five_questions_lines(self, five_questions: Optional[Dict[str, Any]]) -> List[str]:
+        fq = five_questions or {}
+        if not isinstance(fq, dict):
+            return []
+        q_items = [
+            ("① 這是什麼", (fq.get("what_is_it") or "").strip()),
+            ("② 要不要辦／期限", (fq.get("need_action_and_deadline") or "").strip()),
+            ("③ 去哪裡／帶什麼", (fq.get("where_and_what_to_bring") or "").strip()),
+            ("④ 哪裡要簽名", (fq.get("where_to_sign") or "").strip()),
+            ("⑤ 注意事項", (fq.get("important_notes") or "").strip()),
+        ]
+        if not any(val for _, val in q_items):
+            return []
+        return [f"{label}：{val}" for label, val in q_items if val]
+
     def build_line_share_text(
         self,
         doc_title: str,
@@ -150,33 +307,69 @@ class FamilyGuardianStore:
         is_scam: bool,
         summary: str,
         suspicious_demands: Optional[List[str]] = None,
-        custom_note: str = ""
+        custom_note: str = "",
+        five_questions: Optional[Dict[str, Any]] = None,
+        image_source: Optional[Union[bytes, str]] = None
     ) -> str:
+        # 若傳入的 summary 本身已經是組裝好的完整導讀訊息（例如從電腦版開啟 LINE 轉傳），直接回傳避免重複包裝
+        if "【銀齡金融翻譯官｜" in (summary or "") and "五題白話導讀" in (summary or ""):
+            return summary.strip()
+
+        img_id = self.save_shared_image(image_source)
+        public_base = self.get_active_public_base_url()
         demands = suspicious_demands or []
+        fq_lines = self._format_five_questions_lines(five_questions)
+
         if is_scam:
             lines = [
                 "🚨【銀齡金融翻譯官｜高風險防詐緊急通知】🚨",
-                f"📄 文件名稱：{doc_title}（{doc_category}）",
-                f"⚠️ AI 風險判定：高度疑似詐騙／異常要求！",
-                f"💡 白話重點：{summary}"
+                f"📄 單據：{doc_title}（{doc_category}）",
+                "⚠️ AI 風險判定：高度疑似詐騙／異常要求！",
+                f"💡 重點：{summary}"
             ]
             if demands:
                 lines.append("🛑 偵測到的可疑要求：")
                 for d in demands[:4]:
                     lines.append(f"  • {d}")
+            if fq_lines and "① 這是什麼" not in (summary or ""):
+                lines.append("")
+                lines.append("📖【五題白話導讀】")
+                lines.extend(fq_lines)
             if custom_note:
+                lines.append("")
                 lines.append(f"📌 系統提醒：{custom_note}")
             lines.append("📞 請立即聯繫長輩確認，切勿讓長輩依單據電話匯款，並可撥打 165 反詐騙專線查證！")
         else:
             lines = [
-                "💚【銀齡金融翻譯官｜長輩金融文件協助確認】",
-                f"📄 文件名稱：{doc_title}（{doc_category}）",
-                f"💡 白話導讀摘要：{summary}",
+                "【銀齡金融翻譯官｜金融文件導讀】",
+                f"📄 單據：{doc_title}（{doc_category}）",
+                f"💡 重點：{summary}",
             ]
+            if fq_lines and "① 這是什麼" not in (summary or ""):
+                lines.append("")
+                lines.append("📖【五題白話導讀】")
+                lines.extend(fq_lines)
             if custom_note:
-                lines.append(f"📌 備註：{custom_note}")
-            lines.append("👉 長輩剛透過「銀齡金融翻譯官」完成文件導讀，請您有空時協助關心或陪同辦理！")
-        return "\n".join(lines)
+                lines.append("")
+                lines.append(f"📌 {custom_note}")
+            lines.append("👉 長輩剛透過「銀齡金融翻譯官」完成文件導讀，分享給家人一起了解與關心！")
+
+        base_text = "\n".join(lines)
+        digest = hashlib.md5(f"{doc_title}|{img_id}|{base_text}".encode("utf-8")).hexdigest()[:10]
+        share_id = f"s_{digest}"
+
+        if img_id and public_base and "/api/line/doc-view/" not in base_text:
+            final_text = f"{base_text}\n\n📸 點此查看長輩拍的單據原圖：\n{public_base}/api/line/doc-view/{share_id}"
+        else:
+            final_text = base_text
+
+        self.save_share_link(
+            share_text=final_text,
+            image_id=img_id,
+            doc_title=doc_title,
+            share_id=share_id
+        )
+        return final_text
 
     def build_line_flex_message(
         self,
@@ -185,9 +378,14 @@ class FamilyGuardianStore:
         is_scam: bool,
         summary: str,
         suspicious_demands: Optional[List[str]] = None,
-        custom_note: str = ""
+        custom_note: str = "",
+        five_questions: Optional[Dict[str, Any]] = None,
+        image_source: Optional[Union[bytes, str]] = None
     ) -> Dict[str, Any]:
+        img_id = self.save_shared_image(image_source)
+        public_base = self.get_active_public_base_url()
         demands = suspicious_demands or []
+        fq_lines = self._format_five_questions_lines(five_questions)
         header_bg = "#DC2626" if is_scam else "#0F5C5C"
         badge_text = "🚨 高風險可疑文件警報" if is_scam else "💚 長輩金融文件協助確認"
         alt_text = f"【銀齡金融翻譯官】{badge_text}：{doc_title}"
@@ -214,7 +412,7 @@ class FamilyGuardianStore:
             },
             {
                 "type": "text",
-                "text": summary or "長輩傳送了一份金融文件，請協助查看。",
+                "text": (summary or "長輩傳送了一份金融文件，請協助查看。")[:1800],
                 "size": "sm",
                 "color": "#334155",
                 "wrap": True,
@@ -241,6 +439,29 @@ class FamilyGuardianStore:
                     "margin": "xs"
                 })
 
+        if fq_lines and "① 這是什麼" not in (summary or ""):
+            body_contents.append({
+                "type": "separator",
+                "margin": "md"
+            })
+            body_contents.append({
+                "type": "text",
+                "text": "📖 五題白話導讀：",
+                "weight": "bold",
+                "size": "xs",
+                "color": "#0F5C5C" if not is_scam else "#B91C1C",
+                "margin": "md"
+            })
+            for ql in fq_lines:
+                body_contents.append({
+                    "type": "text",
+                    "text": ql[:400],
+                    "size": "xs",
+                    "color": "#334155",
+                    "wrap": True,
+                    "margin": "xs"
+                })
+
         if custom_note:
             body_contents.append({
                 "type": "text",
@@ -251,20 +472,53 @@ class FamilyGuardianStore:
                 "margin": "md"
             })
 
-        # 組裝適合放入 LINE Flex URI 按鈕（上限 1000 字元）的精簡轉傳文字，確保手機/電腦點擊轉傳 100% 正常顯示繁體中文（絕不變問號）
-        short_share_lines = [
-            f"【銀齡金融翻譯官｜{'防詐緊急警報' if is_scam else '金融文件導讀'}】",
-            f"📄 單據：{doc_title[:24]}",
-            f"💡 重點：{(summary or '')[:45]}"
-        ]
-        if is_scam and demands:
-            short_share_lines.append(f"⚠️ 可疑要求：{demands[0][:25]}")
-        elif custom_note:
-            short_share_lines.append(f"📌 {custom_note[:25]}")
-        short_share_text = "\n".join(short_share_lines)
-        while len("https://line.me/R/share?text=" + urllib.parse.quote(short_share_text)) > 950 and len(short_share_text) > 20:
-            short_share_text = short_share_text[:-5] + "…"
-        safe_share_uri = "https://line.me/R/share?text=" + urllib.parse.quote(short_share_text)
+        # 完整轉傳文字（包含單據＋重點＋完整五題白話導讀 ①~⑤＋單據原圖預覽連結）
+        full_share_text = self.build_line_share_text(
+            doc_title=doc_title,
+            doc_category=doc_category,
+            is_scam=is_scam,
+            summary=summary,
+            suspicious_demands=demands,
+            custom_note=custom_note,
+            five_questions=five_questions,
+            image_source=img_id
+        )
+
+        # 取得對應之 share_id
+        share_match = re.search(r"/api/line/doc-view/(s_[a-zA-Z0-9_]+)", full_share_text)
+        if share_match:
+            share_id = share_match.group(1)
+        else:
+            share_id = self.save_share_link(
+                share_text=full_share_text,
+                image_id=img_id,
+                doc_title=doc_title
+            )
+
+        safe_chars = "()/:~,.!-*0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        direct_uri = "https://line.me/R/share?text=" + urllib.parse.quote(full_share_text, safe=safe_chars)
+
+        if public_base:
+            safe_share_uri = f"{public_base}/api/line/share/{share_id}"
+        elif len(direct_uri) <= 995:
+            safe_share_uri = direct_uri
+        else:
+            base = full_share_text.replace("（", "(").replace("）", ")").replace("：", ":").replace("｜", "|").replace("／", "/")
+            while len("https://line.me/R/share?text=" + urllib.parse.quote(base, safe=safe_chars)) > 990 and len(base) > 20:
+                cut = max(base.rfind("，"), base.rfind("；"), base.rfind("|"), base.rfind("\n"))
+                if cut > 30:
+                    base = base[:cut].rstrip("，；| ") + "。"
+                else:
+                    base = base[:-4] + "。"
+            safe_share_uri = "https://line.me/R/share?text=" + urllib.parse.quote(base, safe=safe_chars)
+
+        has_five_q = bool(fq_lines) or ("五題白話導讀" in (summary or ""))
+        if img_id and public_base and has_five_q:
+            share_btn_label = "💬 點此轉傳導讀＋單據圖片給家人"
+        elif has_five_q:
+            share_btn_label = "💬 點此轉傳完整五題導讀給家人"
+        else:
+            share_btn_label = "💬 點此轉傳給其他好友／群組"
 
         footer_contents: List[Dict[str, Any]] = [
             {
@@ -274,11 +528,22 @@ class FamilyGuardianStore:
                 "height": "sm",
                 "action": {
                     "type": "uri",
-                    "label": "💬 點此轉傳給其他好友／群組",
+                    "label": share_btn_label,
                     "uri": safe_share_uri
                 }
             }
         ]
+        if img_id and public_base:
+            footer_contents.append({
+                "type": "button",
+                "style": "secondary",
+                "height": "sm",
+                "action": {
+                    "type": "uri",
+                    "label": "🖼️ 點此放大查看單據原圖",
+                    "uri": f"{public_base}/api/line/doc-view/{share_id}"
+                }
+            })
         if is_scam:
             footer_contents.append({
                 "type": "button",
@@ -292,7 +557,11 @@ class FamilyGuardianStore:
             })
         footer_contents.append({
             "type": "text",
-            "text": "請撥打電話關心長輩，或直接於此聊天室打字回覆長輩" if is_scam else "可直接於此聊天室打字回覆長輩，或點上方綠鈕轉傳家人",
+            "text": (
+                "請撥打電話關心長輩，或點上方綠鈕連同單據圖片轉傳家人"
+                if is_scam
+                else "點上方綠鈕可將「五題導讀＋單據原圖預覽」一併轉傳給家人！"
+            ),
             "size": "xxs",
             "color": "#64748B",
             "align": "center",
@@ -300,47 +569,64 @@ class FamilyGuardianStore:
             "margin": "xs"
         })
 
+        bubble_obj: Dict[str, Any] = {
+            "type": "bubble",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": header_bg,
+                "paddingAll": "14px",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": "銀齡金融翻譯官・家屬守護網",
+                        "color": "#FFFFFFCC",
+                        "size": "xs",
+                        "weight": "bold"
+                    },
+                    {
+                        "type": "text",
+                        "text": badge_text,
+                        "color": "#FFFFFF",
+                        "size": "md",
+                        "weight": "bold",
+                        "margin": "xs"
+                    }
+                ]
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "sm",
+                "contents": body_contents
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "sm",
+                "contents": footer_contents
+            }
+        }
+
+        if img_id and public_base:
+            img_url = f"{public_base}/api/line/doc-image/{img_id}.jpg"
+            bubble_obj["hero"] = {
+                "type": "image",
+                "url": img_url,
+                "size": "full",
+                "aspectRatio": "16:10",
+                "aspectMode": "cover",
+                "action": {
+                    "type": "uri",
+                    "label": "查看單據原圖",
+                    "uri": f"{public_base}/api/line/doc-view/{share_id}"
+                }
+            }
+
         return {
             "type": "flex",
             "altText": alt_text[:390],
-            "contents": {
-                "type": "bubble",
-                "header": {
-                    "type": "box",
-                    "layout": "vertical",
-                    "backgroundColor": header_bg,
-                    "paddingAll": "14px",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": "銀齡金融翻譯官・家屬守護網",
-                            "color": "#FFFFFFCC",
-                            "size": "xs",
-                            "weight": "bold"
-                        },
-                        {
-                            "type": "text",
-                            "text": badge_text,
-                            "color": "#FFFFFF",
-                            "size": "md",
-                            "weight": "bold",
-                            "margin": "xs"
-                        }
-                    ]
-                },
-                "body": {
-                    "type": "box",
-                    "layout": "vertical",
-                    "spacing": "sm",
-                    "contents": body_contents
-                },
-                "footer": {
-                    "type": "box",
-                    "layout": "vertical",
-                    "spacing": "sm",
-                    "contents": footer_contents
-                }
-            }
+            "contents": bubble_obj
         }
 
     async def send_real_line_message(
@@ -352,7 +638,9 @@ class FamilyGuardianStore:
         suspicious_demands: Optional[List[str]] = None,
         custom_note: str = "",
         channel_access_token: Optional[str] = None,
-        target_user_id: Optional[str] = None
+        target_user_id: Optional[str] = None,
+        five_questions: Optional[Dict[str, Any]] = None,
+        image_source: Optional[Union[bytes, str]] = None
     ) -> Dict[str, Any]:
         cfg = self.get_line_config()
         token = (channel_access_token or "").strip() or cfg["_raw_token"]
@@ -362,6 +650,9 @@ class FamilyGuardianStore:
                 "mode": "none",
                 "error": "尚未設定 LINE Channel Access Token"
             }
+
+        img_id = self.save_shared_image(image_source)
+        public_base = self.get_active_public_base_url()
 
         # 收集所有有綁定 line_user_id 的家屬，或使用 default_user_id
         user_ids: List[str] = []
@@ -382,7 +673,9 @@ class FamilyGuardianStore:
             is_scam=is_scam,
             summary=summary,
             suspicious_demands=suspicious_demands,
-            custom_note=custom_note
+            custom_note=custom_note,
+            five_questions=five_questions,
+            image_source=img_id
         )
         text_msg = {
             "type": "text",
@@ -392,9 +685,21 @@ class FamilyGuardianStore:
                 is_scam=is_scam,
                 summary=summary,
                 suspicious_demands=suspicious_demands,
-                custom_note=custom_note
+                custom_note=custom_note,
+                five_questions=five_questions,
+                image_source=img_id
             )
         }
+
+        messages_with_img: List[Dict[str, Any]] = []
+        if img_id and public_base:
+            img_url = f"{public_base}/api/line/doc-image/{img_id}.jpg"
+            messages_with_img.append({
+                "type": "image",
+                "originalContentUrl": img_url,
+                "previewImageUrl": img_url
+            })
+        messages_with_img.extend([flex_msg, text_msg])
 
         headers = {
             "Authorization": f"Bearer {token}",
@@ -403,47 +708,62 @@ class FamilyGuardianStore:
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                # 若有指定 User ID，先嘗試 Push API；若無指定 User ID，使用 Broadcast 廣播給所有加官方帳號好友的家屬
                 if user_ids:
                     pushed_to = []
                     for uid in user_ids:
                         resp = await client.post(
                             "https://api.line.me/v2/bot/message/push",
                             headers=headers,
-                            json={"to": uid, "messages": [flex_msg, text_msg]}
+                            json={"to": uid, "messages": messages_with_img}
                         )
                         if resp.status_code == 200:
                             pushed_to.append(uid)
                         else:
-                            # Fallback to pure text if Flex fails
-                            resp2 = await client.post(
+                            resp_fb = await client.post(
                                 "https://api.line.me/v2/bot/message/push",
                                 headers=headers,
-                                json={"to": uid, "messages": [text_msg]}
+                                json={"to": uid, "messages": [flex_msg, text_msg]}
                             )
-                            if resp2.status_code == 200:
+                            if resp_fb.status_code == 200:
                                 pushed_to.append(uid)
+                            else:
+                                resp2 = await client.post(
+                                    "https://api.line.me/v2/bot/message/push",
+                                    headers=headers,
+                                    json={"to": uid, "messages": [text_msg]}
+                                )
+                                if resp2.status_code == 200:
+                                    pushed_to.append(uid)
                     if pushed_to:
                         return {
                             "ok": True,
                             "mode": "push",
-                            "message": f"已透過 LINE Push API 推播至指定家屬（{len(pushed_to)} 位）！"
+                            "message": f"已透過 LINE Push API 推播「單據照片＋五題導讀卡片」至指定家屬（{len(pushed_to)} 位）！"
                         }
 
-                # 使用 Broadcast 廣播給所有已加入此 LINE 官方帳號好友的家屬（免查 User ID 最方便！）
                 b_resp = await client.post(
                     "https://api.line.me/v2/bot/message/broadcast",
                     headers=headers,
-                    json={"messages": [flex_msg, text_msg]}
+                    json={"messages": messages_with_img}
                 )
                 if b_resp.status_code == 200:
                     return {
                         "ok": True,
                         "mode": "broadcast",
-                        "message": "已透過 LINE 官方帳號廣播推播（Broadcast）發送 Flex 防詐／導讀卡片與完整中文訊息至家屬 LINE！"
+                        "message": "已透過 LINE 官方帳號廣播發送「單據照片＋五題導讀卡片」至家屬 LINE！"
                     }
                 else:
-                    # Fallback to text broadcast
+                    b_resp_fb = await client.post(
+                        "https://api.line.me/v2/bot/message/broadcast",
+                        headers=headers,
+                        json={"messages": [flex_msg, text_msg]}
+                    )
+                    if b_resp_fb.status_code == 200:
+                        return {
+                            "ok": True,
+                            "mode": "broadcast",
+                            "message": "已透過 LINE 官方帳號廣播發送 Flex 導讀卡片與完整中文訊息至家屬 LINE！"
+                        }
                     b_resp2 = await client.post(
                         "https://api.line.me/v2/bot/message/broadcast",
                         headers=headers,
@@ -479,16 +799,55 @@ class FamilyGuardianStore:
                 "message": row["reply_message"]
             }
         demands = json.loads(row["suspicious_demands_json"] or "[]")
+        row_keys = row.keys()
+        fq: Dict[str, Any] = {}
+        if "five_questions_json" in row_keys and row["five_questions_json"]:
+            try:
+                fq = json.loads(row["five_questions_json"] or "{}")
+            except Exception:
+                fq = {}
+        img_id = (row["image_id"] or "") if "image_id" in row_keys else ""
+        if not fq or not any(fq.values()) or not img_id:
+            try:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT q1_what_is_it, q2_need_action, q3_where_and_what, q4_where_to_sign, q5_important_notes, original_image_url
+                    FROM recognition_records
+                    WHERE doc_title = ?
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (row["doc_title"],)
+                )
+                rrec = cur.fetchone()
+                conn.close()
+                if rrec:
+                    if not fq or not any(fq.values()):
+                        fq = {
+                            "what_is_it": rrec["q1_what_is_it"] or "",
+                            "need_action_and_deadline": rrec["q2_need_action"] or "",
+                            "where_and_what_to_bring": rrec["q3_where_and_what"] or "",
+                            "where_to_sign": rrec["q4_where_to_sign"] or "",
+                            "important_notes": rrec["q5_important_notes"] or "",
+                        }
+                    if not img_id and rrec["original_image_url"]:
+                        img_id = self.save_shared_image(rrec["original_image_url"])
+            except Exception:
+                pass
+
         share_text = self.build_line_share_text(
             doc_title=row["doc_title"],
             doc_category=row["doc_category"],
             is_scam=bool(row["is_scam"]),
             summary=row["summary"] or "",
             suspicious_demands=demands,
-            custom_note=row["custom_note"] or ""
+            custom_note=row["custom_note"] or "",
+            five_questions=fq,
+            image_source=img_id
         )
         line_share_url = f"https://line.me/R/share?text={urllib.parse.quote(share_text)}"
-        line_pushed = bool(row["line_pushed"]) if "line_pushed" in row.keys() else False
+        line_pushed = bool(row["line_pushed"]) if "line_pushed" in row_keys else False
         return {
             "id": row["id"],
             "timestamp": row["timestamp"],
@@ -498,6 +857,8 @@ class FamilyGuardianStore:
             "is_scam": bool(row["is_scam"]),
             "summary": row["summary"] or "",
             "suspicious_demands": demands,
+            "five_questions": fq,
+            "image_id": img_id,
             "custom_note": row["custom_note"] or "",
             "recipients": json.loads(row["recipients_json"] or "[]"),
             "status": row["status"],
@@ -692,10 +1053,13 @@ class FamilyGuardianStore:
         alert_type: str = "family_share",
         suspicious_demands: Optional[List[str]] = None,
         custom_note: str = "",
-        line_pushed: bool = False
+        line_pushed: bool = False,
+        five_questions: Optional[Dict[str, Any]] = None,
+        image_source: Optional[Union[bytes, str]] = None
     ) -> Dict[str, Any]:
         now_time = datetime.now().strftime("今日 %H:%M")
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        img_id = self.save_shared_image(image_source)
         guardians = self.get_guardians()
 
         recipients = [
@@ -721,9 +1085,9 @@ class FamilyGuardianStore:
         cur.execute("""
             INSERT INTO family_notifications (
                 id, timestamp, doc_title, doc_category, alert_type, is_scam,
-                summary, suspicious_demands_json, custom_note, recipients_json,
+                summary, suspicious_demands_json, five_questions_json, image_id, custom_note, recipients_json,
                 status, line_pushed, reply_sender, reply_time, reply_message, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
         """, (
             notif_id,
             now_time,
@@ -733,6 +1097,8 @@ class FamilyGuardianStore:
             1 if is_scam else 0,
             summary,
             json.dumps(suspicious_demands or [], ensure_ascii=False),
+            json.dumps(five_questions or {}, ensure_ascii=False),
+            img_id,
             custom_note,
             json.dumps(recipients, ensure_ascii=False),
             status,
@@ -1593,24 +1959,29 @@ class FamilyGuardianStore:
                             analysis=analysis_res
                         )
                         fq = analysis_res.get("five_questions") or {}
+                        img_id = self.save_shared_image(img_bytes)
+                        note_str = f"期限：{analysis_res.get('deadline', '請見單據')}｜下一步：{analysis_res.get('next_step_short', '')}"
                         flex_card = self.build_line_flex_message(
                             doc_title=analysis_res["doc_title"],
                             doc_category=analysis_res["doc_category"],
                             is_scam=analysis_res["is_scam"],
                             summary=analysis_res["summary_one_line"],
                             suspicious_demands=analysis_res.get("scam_analysis", {}).get("suspicious_demands", []),
-                            custom_note=f"期限：{analysis_res.get('deadline', '請見單據')}｜下一步：{analysis_res.get('next_step_short', '')}"
+                            custom_note=note_str,
+                            five_questions=fq,
+                            image_source=img_id
                         )
                         five_q_text = {
                             "type": "text",
-                            "text": (
-                                f"📖【{analysis_res['doc_title']}｜五題白話導讀】\n"
-                                f"① 這是什麼：{fq.get('what_is_it', '')}\n"
-                                f"② 要不要辦／期限：{fq.get('need_action_and_deadline', '')}\n"
-                                f"③ 去哪裡／帶什麼：{fq.get('where_and_what_to_bring', '')}\n"
-                                f"④ 哪裡要簽名：{fq.get('where_to_sign', '')}\n"
-                                f"⑤ 注意事項：{fq.get('important_notes', '')}\n\n"
-                                f"（此筆辨識結果已同步存入「銀齡金融翻譯官」網頁收集庫！）"
+                            "text": self.build_line_share_text(
+                                doc_title=analysis_res["doc_title"],
+                                doc_category=analysis_res["doc_category"],
+                                is_scam=analysis_res["is_scam"],
+                                summary=analysis_res["summary_one_line"],
+                                suspicious_demands=analysis_res.get("scam_analysis", {}).get("suspicious_demands", []),
+                                custom_note=note_str,
+                                five_questions=fq,
+                                image_source=img_id
                             )
                         }
                         await self._reply_line(reply_token, [flex_card, five_q_text], token)

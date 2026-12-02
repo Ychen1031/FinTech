@@ -661,6 +661,21 @@ export default function FamilyGuardianModal({
 
                   <p className="mt-2.5 text-base text-slate-700 font-medium">{notif.summary}</p>
 
+                  {notif.five_questions?.what_is_it && (
+                    <details className="mt-2.5 rounded-xl border border-teal-200 bg-white/80 px-3.5 py-2.5 text-sm text-slate-700">
+                      <summary className="cursor-pointer font-bold text-[#0f5c5c] select-none">
+                        📖 已隨附「五題白話導讀」（轉傳時將一併發送給家人，點擊可預覽）
+                      </summary>
+                      <div className="mt-2 space-y-1.5 border-t border-slate-100 pt-2 text-xs sm:text-sm leading-relaxed">
+                        <div><strong>① 這是什麼：</strong>{notif.five_questions.what_is_it}</div>
+                        <div><strong>② 要不要辦／期限：</strong>{notif.five_questions.need_action_and_deadline}</div>
+                        <div><strong>③ 去哪裡／帶什麼：</strong>{notif.five_questions.where_and_what_to_bring}</div>
+                        <div><strong>④ 哪裡要簽名：</strong>{notif.five_questions.where_to_sign}</div>
+                        <div><strong>⑤ 注意事項：</strong>{notif.five_questions.important_notes}</div>
+                      </div>
+                    </details>
+                  )}
+
                   {notif.suspicious_demands?.length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-2">
                       {notif.suspicious_demands.map((d, idx) => (

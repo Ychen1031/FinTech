@@ -156,9 +156,9 @@ export default function CameraModal({ isOpen, onClose, onCaptureSample, onUpload
                 onChange={(e) => setSelectedDemoDoc(e.target.value)}
                 className="w-full rounded-xl bg-[#0e2729] px-3 py-2 text-base font-medium text-white border border-teal-600 focus:outline-none"
               >
-                <option value="bank_kyc">1. 客戶審查權益通知（畫面 2~5 銀行通知）</option>
-                <option value="insurance_maturity">2. 3 年期儲蓄險保單到期通知（模組二範例）</option>
-                <option value="scam_urgent_account">3. 緊急帳戶通知（畫面 6 可疑詐騙警示）</option>
+                <option value="bank_kyc">1. 客戶審查權益通知（銀行通知）</option>
+                <option value="insurance_maturity">2. 3 年期儲蓄險保單到期通知（保險通知）</option>
+                <option value="scam_urgent_account">3. 緊急帳戶通知（可疑詐騙警示）</option>
                 <option value="credit_card_bill">4. 11 月份信用卡消費對帳單（信用卡帳單）</option>
               </select>
             </div>

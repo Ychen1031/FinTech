@@ -357,17 +357,30 @@ export default function ScamQuickCheckerModal({
             </div>
           </div>
 
-          {/* Section 2: Scam Text Tester */}
-          <div className="rounded-2xl bg-white p-5 shadow-sm border border-slate-200">
-            <h4 className="text-base font-bold text-slate-800 mb-2 flex items-center gap-2">
-              <SearchCheck className="h-5 w-5 text-[#0f5c5c]" />
-              模組三：即時防詐文字／簡訊規則檢測器（對應 SQLite `scam_rules` 資料表）
-            </h4>
-            <p className="text-xs text-slate-500 mb-3">
-              長輩若收到可疑簡訊、LINE 訊息或紙本通知，系統會比對「私人 LINE、驗證碼、私人指定帳戶、限時 30 分鐘、切勿問行員、保證高報酬」等六大高風險規則：
-            </p>
+          {/* Section 2: Scam Text Tester + Official Bank Whitelist & Phishing URL Interceptor */}
+          <div className="rounded-2xl bg-white p-5 shadow-sm border border-slate-200 space-y-4">
+            <div>
+              <h4 className="text-base font-bold text-slate-800 mb-1 flex items-center gap-2">
+                <SearchCheck className="h-5 w-5 text-[#0f5c5c]" />
+                模組三：165 防詐話術 ＋ 台灣主要銀行「官方電話白名單反查 ＆ 釣魚網址攔截」測試器
+              </h4>
+              <p className="text-xs text-slate-500">
+                自動擷取單據或簡訊內的「電話號碼」與「網址連結」，比對台灣 17 大銀行／郵局／公用事業官方白名單，即時攔截 `09xx` 私人偽冒專線、`bit.ly / reurl.cc` 短網址與 `.top / .xyz` 釣魚網域：
+              </p>
+            </div>
 
-            <div className="flex flex-wrap gap-2 mb-3">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setTestText(
+                    '【中國信託帳戶異常通知】您的網銀將暫停轉帳功能，請立即點擊 https://ctbc-verify88.top 或 https://reurl.cc/9k2x1a 登入驗證，或撥打緊急專員電話 0988-168-999 解除限制。'
+                  )
+                }
+                className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-extrabold text-white shadow-xs hover:bg-rose-700"
+              >
+                🔥 範例 A：釣魚網址＋假冒客服手機攔截
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -375,9 +388,9 @@ export default function ScamQuickCheckerModal({
                     '【緊急帳戶通知】您的帳戶即將被凍結！請在 30 分鐘內完成匯款至私人指定帳戶繳交驗證金，切勿向銀行人員詢問。'
                   )
                 }
-                className="rounded-lg bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800 border border-rose-200 hover:bg-rose-100"
+                className="rounded-lg bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-800 border border-rose-200 hover:bg-rose-100"
               >
-                範例 A：假冒銀行凍結帳戶
+                範例 B：假冒銀行凍結帳戶
               </button>
               <button
                 type="button"
@@ -386,20 +399,20 @@ export default function ScamQuickCheckerModal({
                     '【VIP 理財專案】張老師內線佈局，保證獲利、穩賺不賠，月息 15% 高報酬！請立即點擊連結加入私人 LINE 群組並提供網銀密碼。'
                   )
                 }
-                className="rounded-lg bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 border border-amber-200 hover:bg-amber-100"
+                className="rounded-lg bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 border border-amber-200 hover:bg-amber-100"
               >
-                範例 B：假投資加私人 LINE 詐騙
+                範例 C：假投資加私人 LINE 詐騙
               </button>
               <button
                 type="button"
                 onClick={() =>
                   setTestText(
-                    '親愛的客戶您好，為配合洗錢防制法令定期更新客戶資料，請於收受本通知 60 天內攜帶身分證與客戶資料確認函親至本行各分行辦理。'
+                    '【中國信託商業銀行】親愛的客戶您好，為配合洗錢防制法令定期更新客戶資料，請於 60 天內至 https://www.ctbcbank.com 或撥打官方客服 0800-024-365 洽詢辦理。'
                   )
                 }
-                className="rounded-lg bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                className="rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
               >
-                範例 C：正常銀行客戶審查通知
+                範例 D：真實銀行官方電話＆官方網址（白名單通過）
               </button>
             </div>
 
@@ -408,49 +421,111 @@ export default function ScamQuickCheckerModal({
               value={testText}
               onChange={(e) => setTestText(e.target.value)}
               className="w-full rounded-xl border border-slate-300 p-3 text-sm text-slate-800 focus:border-[#0f5c5c] focus:outline-none"
-              placeholder="請貼上要檢測的通知單或簡訊內容..."
+              placeholder="請貼上要檢測的通知單、電話號碼、網址或簡訊內容..."
             />
 
-            <div className="mt-3 flex justify-end">
+            <div className="flex justify-end">
               <button
                 type="button"
                 onClick={handleRunCheck}
                 disabled={loading}
-                className="rounded-xl bg-[#0f5c5c] px-5 py-2.5 text-sm font-bold text-white hover:bg-[#0b4646]"
+                className="rounded-xl bg-[#0f5c5c] px-5 py-2.5 text-sm font-bold text-white hover:bg-[#0b4646] shadow-xs"
               >
-                {loading ? '正在比對防詐規則庫...' : '立即執行防詐風險檢測'}
+                {loading ? '正在執行白名單反查與釣魚攔截...' : '🛡️ 立即執行白名單反查＆防詐檢測'}
               </button>
             </div>
 
             {checkResult && (
               <div
-                className={`mt-4 rounded-xl p-4 border ${
+                className={`rounded-2xl p-4 border-2 space-y-3.5 ${
                   checkResult.is_scam_warning
                     ? 'bg-[#fdede4] border-rose-300 text-[#963b22]'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-900'
                 }`}
               >
-                <div className="flex items-center gap-2 font-bold text-base">
+                <div className="flex items-center gap-2 font-extrabold text-base">
                   {checkResult.is_scam_warning ? (
                     <>
-                      <AlertTriangle className="h-5 w-5 text-rose-600" />
-                      <span>【高風險警示】{checkResult.headline}</span>
+                      <AlertTriangle className="h-5 w-5 text-rose-600 shrink-0" />
+                      <span>【高風險攔截警示】{checkResult.headline}</span>
                     </>
                   ) : (
                     <>
-                      <ShieldCheck className="h-5 w-5 text-emerald-600" />
-                      <span>【低風險】{checkResult.headline}</span>
+                      <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0" />
+                      <span>【安全通過】{checkResult.headline}</span>
                     </>
                   )}
                 </div>
 
+                {/* 對應銀行官方白名單資訊 */}
+                {checkResult.whitelist_verification?.matched_institution && (
+                  <div className="rounded-xl bg-white/95 p-3.5 border border-teal-200 text-slate-800 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold text-[#0f5c5c]">
+                      <span>
+                        🏛️ 對應機構官方白名單：{checkResult.whitelist_verification.matched_institution.name}
+                      </span>
+                      <span className="font-mono text-slate-600">
+                        官方網域：{(checkResult.whitelist_verification.matched_institution.official_domains || []).join(' / ')}
+                      </span>
+                    </div>
+                    <p className="text-xs font-bold text-slate-700">
+                      📞 官方認證客服專線：
+                      <span className="text-[#0f5c5c] ml-1">
+                        {(checkResult.whitelist_verification.matched_institution.official_phones || []).join(' 、 ')}
+                      </span>
+                    </p>
+                  </div>
+                )}
+
+                {/* 電話反查與網址攔截明細 */}
+                {(checkResult.whitelist_verification?.phone_checks?.length > 0 ||
+                  checkResult.whitelist_verification?.url_checks?.length > 0) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {(checkResult.whitelist_verification.phone_checks || []).map((pc, idx) => (
+                      <div
+                        key={`p_${idx}`}
+                        className={`rounded-xl p-3 border text-xs space-y-1 ${
+                          pc.status === 'verified_official'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                            : pc.status === 'suspicious_mobile'
+                            ? 'bg-rose-100 border-rose-400 text-rose-950'
+                            : 'bg-amber-50 border-amber-300 text-amber-950'
+                        }`}
+                      >
+                        <div className="font-extrabold flex items-center justify-between gap-1">
+                          <span>📞 電話：{pc.phone}</span>
+                          <span className="rounded bg-white px-2 py-0.5 text-[11px]">{pc.badge}</span>
+                        </div>
+                        <p className="font-semibold opacity-90">{pc.advice}</p>
+                      </div>
+                    ))}
+
+                    {(checkResult.whitelist_verification.url_checks || []).map((uc, idx) => (
+                      <div
+                        key={`u_${idx}`}
+                        className={`rounded-xl p-3 border text-xs space-y-1 ${
+                          uc.status === 'verified_official_domain'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                            : 'bg-rose-100 border-rose-400 text-rose-950'
+                        }`}
+                      >
+                        <div className="font-extrabold flex items-center justify-between gap-1">
+                          <span className="font-mono truncate">🔗 網址：{uc.url}</span>
+                          <span className="rounded bg-white px-2 py-0.5 text-[11px] shrink-0">{uc.badge}</span>
+                        </div>
+                        <p className="font-semibold opacity-90">{uc.advice}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {checkResult.matched_rules?.length > 0 && (
-                  <div className="mt-3 space-y-2">
+                  <div className="space-y-2">
                     {checkResult.matched_rules.map((r) => (
-                      <div key={r.rule_id} className="rounded-lg bg-white/80 p-3 border border-rose-200">
-                        <p className="font-bold text-sm text-rose-800">! 命中規則：{r.label}</p>
+                      <div key={r.rule_id} className="rounded-xl bg-white/90 p-3 border border-rose-200">
+                        <p className="font-bold text-sm text-rose-800">🚨 命中規則：{r.label}</p>
                         <p className="text-xs text-slate-600 mt-0.5">
-                          觸發關鍵字：{r.matched_keywords.join('、')}
+                          觸發特徵：{r.matched_keywords.join('、')}
                         </p>
                         <p className="text-xs text-slate-700 mt-1">{r.description}</p>
                       </div>
@@ -459,6 +534,40 @@ export default function ScamQuickCheckerModal({
                 )}
               </div>
             )}
+
+            {/* 台灣主要銀行官方白名單速查表 */}
+            <div className="pt-3 border-t border-slate-200/80 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-[#16383a]">
+                  🏦 系統內建「台灣主要銀行／郵局／公用事業」官方白名單資料庫（節錄）：
+                </span>
+                <span className="text-[11px] font-bold text-slate-500">
+                  共收錄 17 家機構官方 0800 專線與官方網域
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                {[
+                  { name: '中華郵政 (700)', phone: '0800-700-365', domain: 'post.gov.tw' },
+                  { name: '臺灣銀行 (004)', phone: '0800-025-168', domain: 'bot.com.tw' },
+                  { name: '中國信託 (822)', phone: '0800-024-365', domain: 'ctbcbank.com' },
+                  { name: '國泰世華／人壽 (013)', phone: '0800-818-001', domain: 'cathaybk.com.tw' },
+                  { name: '台北富邦／人壽 (012)', phone: '0800-007-889', domain: 'fubon.com' },
+                  { name: '玉山銀行 (808)', phone: '0800-30-1313', domain: 'esunbank.com' },
+                  { name: '台新銀行 (812)', phone: '0800-023-123', domain: 'taishinbank.com.tw' },
+                  { name: '第一銀行 (007)', phone: '0800-031-111', domain: 'firstbank.com.tw' },
+                  { name: '兆豐銀行 (017)', phone: '0800-016-168', domain: 'megabank.com.tw' }
+                ].map((b) => (
+                  <div
+                    key={b.name}
+                    className="rounded-xl bg-slate-50 px-3 py-2 border border-slate-200/80 flex flex-col justify-between"
+                  >
+                    <span className="font-extrabold text-slate-800">{b.name}</span>
+                    <span className="text-[#0f5c5c] font-bold">📞 {b.phone}</span>
+                    <span className="font-mono text-[11px] text-slate-500">🌐 {b.domain}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       </div>
